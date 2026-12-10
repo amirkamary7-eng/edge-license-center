@@ -240,6 +240,34 @@ export function createTgcloudKvMock() {
     async delete(key: string): Promise<boolean> {
       return store.delete(key);
     },
+    async compareAndSwap(
+      key: string,
+      expected: unknown,
+      value: unknown
+    ): Promise<{ ok: boolean; value: unknown }> {
+      if (typeof key !== 'string' || !key) {
+        throw new TypeError('KV key must be a non-empty string');
+      }
+      const currentRaw = store.get(key);
+      const currentVal = currentRaw === undefined ? null : structuredClone(currentRaw);
+      const expectedNormalized =
+        expected === null || expected === undefined
+          ? null
+          : JSON.parse(JSON.stringify(expected));
+      const matches =
+        currentVal === null && expectedNormalized === null
+          ? true
+          : currentVal !== null &&
+            expectedNormalized !== null &&
+            JSON.stringify(currentVal) === JSON.stringify(expectedNormalized);
+
+      if (!matches) {
+        return { ok: false, value: currentVal };
+      }
+      const stored = JSON.parse(JSON.stringify(value));
+      store.set(key, stored);
+      return { ok: true, value: structuredClone(stored) };
+    },
   };
 }
 

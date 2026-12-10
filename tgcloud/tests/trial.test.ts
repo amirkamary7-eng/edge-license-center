@@ -12,6 +12,7 @@ import adminProvisionSecrets, {
   ADMIN_CHALLENGE_TTL_SECONDS,
   ADMIN_MAX_PAYLOAD_BYTES,
   ADMIN_OWNER_KV_KEY,
+  setConfiguredBackendOwnerTelegramId,
 } from '../endpoints/adminProvisionSecrets.js';
 import {
   HANDOFF_HMAC_KEY_BYTE_LENGTH,
@@ -2147,6 +2148,219 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       });
 
       ctxState.rawSqlite.close();
+    });
+
+    it('23. [Step 1.2.5 Audit] Enforces ConfiguredBackendOwnerTelegramId bootstrap on uninitialized KV, ignores undocumented ctx.ownerTelegramId, exposes currentConfigStatus for post-KV-crash detection, and prevents silent configVersion rollback', async () => {
+      const ctxState = createFreshTestContext();
+      // Leave KV 100% uninitialized (neither config:owner_telegram_id nor secrets:trial_config exists)
+      await ctxState.kvStore.del(ADMIN_OWNER_KV_KEY);
+      await ctxState.kvStore.del(TRIAL_SECRETS_KV_KEY);
+      setConfiguredBackendOwnerTelegramId(null);
+
+      try {
+        // 23a. Undocumented ctx.ownerTelegramId must NEVER be trusted when backend owner ID is unconfigured
+        await expectEndpointError(
+          adminProvisionSecrets(
+            { action: 'issueChallenge' },
+            {
+              db: ctxState.dbClient,
+              kv: ctxState.kvStore,
+              now: () => BASE_NOW_MS,
+              ownerTelegramId: NON_OWNER_TELEGRAM_ID,
+              initData: {
+                user: { id: Number(NON_OWNER_TELEGRAM_ID), first_name: 'Attacker' },
+                auth_date: BASE_NOW_SEC,
+              },
+            } as unknown as Record<string, unknown>
+          ),
+          'SERVER_UNAVAILABLE',
+          'OWNER_TELEGRAM_ID_NOT_CONFIGURED'
+        );
+
+        // 23b. Deterministic Bootstrap via ConfiguredBackendOwnerTelegramId on 100% uninitialized KV
+        setConfiguredBackendOwnerTelegramId(OWNER_TELEGRAM_ID);
+
+        // Even if ctx.ownerTelegramId or KV has another ID, ConfiguredBackendOwnerTelegramId (Precedence 1) wins
+        await ctxState.kvStore.set(ADMIN_OWNER_KV_KEY, NON_OWNER_TELEGRAM_ID);
+        await expectEndpointError(
+          adminProvisionSecrets(
+            { action: 'issueChallenge' },
+            {
+              db: ctxState.dbClient,
+              kv: ctxState.kvStore,
+              now: () => BASE_NOW_MS,
+              ownerTelegramId: NON_OWNER_TELEGRAM_ID,
+              initData: {
+                user: { id: Number(NON_OWNER_TELEGRAM_ID), first_name: 'Attacker' },
+                auth_date: BASE_NOW_SEC,
+              },
+            } as unknown as Record<string, unknown>
+          ),
+          'FORBIDDEN_NOT_OWNER',
+          'CALLER_IS_NOT_OWNER'
+        );
+
+        // Clear KV completely to prove first-time owner bootstrap works on an empty KV store
+        await ctxState.kvStore.del(ADMIN_OWNER_KV_KEY);
+
+        const ownerInitData = {
+          user: { id: Number(OWNER_TELEGRAM_ID), first_name: 'AMIRBTC' },
+          auth_date: BASE_NOW_SEC,
+        };
+
+        const chBootstrap = await adminProvisionSecrets(
+          { action: 'issueChallenge' },
+          {
+            db: ctxState.dbClient,
+            kv: ctxState.kvStore,
+            now: () => BASE_NOW_MS,
+            initData: ownerInitData,
+          }
+        );
+
+        // Verify uninitialized KV status is reported cleanly in issueChallenge
+        expect(chBootstrap.currentConfigStatus).toEqual({
+          provisioned: false,
+          configVersion: 0,
+          activeHmacKids: [],
+          trialRsaKeyId: null,
+          updatedAt: null,
+          updatedByTelegramId: null,
+        });
+
+        // Provision v1 with expectedConfigVersion: 0
+        const provV1 = await adminProvisionSecrets(
+          {
+            action: 'provisionSecrets',
+            challenge: chBootstrap.challenge,
+            expectedConfigVersion: 0,
+            config: {
+              handoffHmacKeys: { '0': TEST_HANDOFF_SECRET_V0 },
+              trialRsaPrivateKeyPem: rsaKeyV1PrivatePem,
+              trialRsaKeyId: 'edge-trial-rsa-v1',
+            },
+          },
+          {
+            db: ctxState.dbClient,
+            kv: ctxState.kvStore,
+            now: () => BASE_NOW_MS,
+            initData: ownerInitData,
+          }
+        );
+        expect(provV1.configVersion).toBe(1);
+
+        // 23c. Post-KV-write crash recovery detection:
+        //      Even if an isolate terminated before audit_logs or HTTP response, the next issueChallenge
+        //      call returns the exact non-sensitive committed KV metadata (`currentConfigStatus`)
+        const chAfterV1 = await adminProvisionSecrets(
+          { action: 'issueChallenge' },
+          {
+            db: ctxState.dbClient,
+            kv: ctxState.kvStore,
+            now: () => BASE_NOW_MS + 1_000,
+            initData: ownerInitData,
+          }
+        );
+        expect(chAfterV1.currentConfigStatus).toEqual({
+          provisioned: true,
+          configVersion: 1,
+          activeHmacKids: ['0'],
+          trialRsaKeyId: 'edge-trial-rsa-v1',
+          updatedAt: new Date(BASE_NOW_MS).toISOString(),
+          updatedByTelegramId: OWNER_TELEGRAM_ID,
+        });
+
+        // 23d. Prevent silent configVersion rollback:
+        //      Attempting to provision with stale expectedConfigVersion: 0 when KV is already at v1 fails closed
+        await expectEndpointError(
+          adminProvisionSecrets(
+            {
+              action: 'provisionSecrets',
+              challenge: chAfterV1.challenge,
+              expectedConfigVersion: 0,
+              config: {
+                handoffHmacKeys: { '0': TEST_HANDOFF_SECRET_V0 },
+                trialRsaPrivateKeyPem: rsaKeyV2PrivatePem,
+                trialRsaKeyId: 'edge-trial-rsa-v2',
+              },
+            },
+            {
+              db: ctxState.dbClient,
+              kv: ctxState.kvStore,
+              now: () => BASE_NOW_MS + 2_000,
+              initData: ownerInitData,
+            }
+          ),
+          'CONFIG_VERSION_MISMATCH',
+          'EXPECTED_CONFIG_VERSION_MISMATCH'
+        );
+
+        // 23e. Simulate a concurrent KV modification between kv.get and kv.compareAndSwap -> fails closed with KV_CONCURRENT_MODIFICATION
+        const chCasRace = await adminProvisionSecrets(
+          { action: 'issueChallenge' },
+          {
+            db: ctxState.dbClient,
+            kv: ctxState.kvStore,
+            now: () => BASE_NOW_MS + 3_000,
+            initData: ownerInitData,
+          }
+        );
+
+        const casConflictKv = {
+          get: (key: string, opts?: { consistent?: boolean }) => ctxState.kvStore.get(key, opts),
+          set: (key: string, val: unknown) => ctxState.kvStore.set(key, val),
+          compareAndSwap: async () => ({ ok: false, value: null }),
+        };
+
+        await expectEndpointError(
+          adminProvisionSecrets(
+            {
+              action: 'provisionSecrets',
+              challenge: chCasRace.challenge,
+              expectedConfigVersion: 1,
+              config: {
+                handoffHmacKeys: { '0': TEST_HANDOFF_SECRET_V0, '1': TEST_HANDOFF_SECRET_V1 },
+                trialRsaPrivateKeyPem: rsaKeyV2PrivatePem,
+                trialRsaKeyId: 'edge-trial-rsa-v2',
+              },
+            },
+            {
+              db: ctxState.dbClient,
+              kv: casConflictKv,
+              now: () => BASE_NOW_MS + 3_000,
+              initData: ownerInitData,
+            }
+          ),
+          'KV_CONCURRENT_MODIFICATION',
+          'KV_COMPARE_AND_SWAP_CONFLICT'
+        );
+
+        // 23f. If an existing KV record has a corrupt/missing configVersion, fail closed with KV_CONFIG_VERSION_CORRUPT
+        //      instead of silently resetting configVersion back to 1
+        await ctxState.kvStore.set(TRIAL_SECRETS_KV_KEY, {
+          HANDOFF_HMAC_KEYS_JSON: JSON.stringify({ '0': TEST_HANDOFF_SECRET_V0 }),
+          TRIAL_RSA_PRIVATE_KEY_PEM: rsaKeyV1PrivatePem,
+          TRIAL_RSA_KEY_ID: 'edge-trial-rsa-v1',
+          configVersion: 0, // Invalid corrupt version
+        });
+
+        await expectEndpointError(
+          adminProvisionSecrets(
+            { action: 'issueChallenge' },
+            {
+              db: ctxState.dbClient,
+              kv: ctxState.kvStore,
+              now: () => BASE_NOW_MS + 4_000,
+              initData: ownerInitData,
+            }
+          ),
+          'KV_CONFIG_VERSION_CORRUPT',
+          'INVALID_EXISTING_CONFIG_VERSION'
+        );
+      } finally {
+        setConfiguredBackendOwnerTelegramId(null);
+        ctxState.rawSqlite.close();
+      }
     });
   });
 });

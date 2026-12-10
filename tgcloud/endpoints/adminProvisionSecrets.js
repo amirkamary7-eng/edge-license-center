@@ -56,14 +56,35 @@ export const ADMIN_MAX_HMAC_KEY_SLOTS = 16; // Slots 0..15
 export const ADMIN_MAX_RSA_PEM_CHARS = 4_096;
 
 /**
- * Backend-configured Owner Telegram ID constant (`AMIRBTC`).
- * When null/empty, the endpoint resolves the owner ID from backend-only `kv.get('config:owner_telegram_id')`
- * (or test harness `ctx.ownerTelegramId`). If unconfigured, fails closed.
+ * Authoritative backend-compiled Owner Telegram ID (`AMIRBTC`).
+ * Precedence 1: When set to the owner's numeric Telegram user ID (a non-secret public
+ * identifier) prior to `tgcloud deploy`, provides a deterministic bootstrap identity
+ * that works immediately even when persistent `kv` is completely uninitialized.
+ * Precedence 2: When null, resolves from backend-only `kv.get('config:owner_telegram_id', { consistent: true })`.
+ * Never reads from `ctx` or `input` so neither undocumented context properties nor
+ * untrusted callers can influence the owner ID.
  */
-export const ConfiguredBackendOwnerTelegramId = null;
+export let ConfiguredBackendOwnerTelegramId = null;
+
+export function setConfiguredBackendOwnerTelegramId(ownerTelegramId) {
+  if (ownerTelegramId === null || ownerTelegramId === undefined) {
+    ConfiguredBackendOwnerTelegramId = null;
+    return;
+  }
+  const candidate = String(ownerTelegramId).trim();
+  if (!/^\d{4,20}$/.test(candidate)) {
+    throw new TypeError('ConfiguredBackendOwnerTelegramId must be a 4..20 digit numeric string or null');
+  }
+  ConfiguredBackendOwnerTelegramId = candidate;
+}
 
 const TOP_LEVEL_ISSUE_KEYS = new Set(['action']);
-const TOP_LEVEL_PROVISION_KEYS = new Set(['action', 'challenge', 'config']);
+const TOP_LEVEL_PROVISION_KEYS = new Set([
+  'action',
+  'challenge',
+  'config',
+  'expectedConfigVersion',
+]);
 const CONFIG_ALLOWED_KEYS = new Set([
   'handoffHmacKeys',
   'trialRsaPrivateKeyPem',
@@ -91,17 +112,7 @@ async function safeRecordAdminAudit(dbClient, entry) {
   }
 }
 
-async function resolveExpectedOwnerTelegramId(ctx, kvClient) {
-  if (
-    typeof ctx?.ownerTelegramId === 'string' ||
-    typeof ctx?.ownerTelegramId === 'number'
-  ) {
-    const candidate = String(ctx.ownerTelegramId).trim();
-    if (/^\d{4,20}$/.test(candidate)) {
-      return candidate;
-    }
-  }
-
+async function resolveExpectedOwnerTelegramId(kvClient) {
   if (
     typeof ConfiguredBackendOwnerTelegramId === 'string' &&
     /^\d{4,20}$/.test(ConfiguredBackendOwnerTelegramId.trim())
@@ -134,6 +145,55 @@ async function resolveExpectedOwnerTelegramId(ctx, kvClient) {
   }
 
   return null;
+}
+
+function extractNonSensitiveConfigStatus(existingConfig) {
+  if (existingConfig === null || existingConfig === undefined) {
+    return {
+      provisioned: false,
+      configVersion: 0,
+      activeHmacKids: [],
+      trialRsaKeyId: null,
+      updatedAt: null,
+      updatedByTelegramId: null,
+    };
+  }
+  if (
+    typeof existingConfig !== 'object' ||
+    Array.isArray(existingConfig) ||
+    !Number.isInteger(existingConfig.configVersion) ||
+    existingConfig.configVersion < 1
+  ) {
+    throw new EndpointError('Existing KV configuration record has an invalid or corrupt configVersion.', {
+      code: 'KV_CONFIG_VERSION_CORRUPT',
+      reason: 'INVALID_EXISTING_CONFIG_VERSION',
+    });
+  }
+
+  let activeHmacKids = [];
+  if (typeof existingConfig.HANDOFF_HMAC_KEYS_JSON === 'string') {
+    try {
+      const parsedMap = JSON.parse(existingConfig.HANDOFF_HMAC_KEYS_JSON);
+      if (parsedMap && typeof parsedMap === 'object' && !Array.isArray(parsedMap)) {
+        activeHmacKids = Object.keys(parsedMap).sort((a, b) => Number(a) - Number(b));
+      }
+    } catch {
+      activeHmacKids = [];
+    }
+  }
+
+  return {
+    provisioned: true,
+    configVersion: existingConfig.configVersion,
+    activeHmacKids,
+    trialRsaKeyId:
+      typeof existingConfig.TRIAL_RSA_KEY_ID === 'string' ? existingConfig.TRIAL_RSA_KEY_ID : null,
+    updatedAt: typeof existingConfig.updatedAt === 'string' ? existingConfig.updatedAt : null,
+    updatedByTelegramId:
+      typeof existingConfig.updatedByTelegramId === 'string'
+        ? existingConfig.updatedByTelegramId
+        : null,
+  };
 }
 
 function pemToDerBytesStrict(pem) {
@@ -370,7 +430,7 @@ export default async function adminProvisionSecrets(input = {}, ctx = {}) {
   }
 
   // 3. Backend-only Owner Telegram ID verification
-  const expectedOwnerTelegramId = await resolveExpectedOwnerTelegramId(ctx, kvClient);
+  const expectedOwnerTelegramId = await resolveExpectedOwnerTelegramId(kvClient);
   if (!expectedOwnerTelegramId) {
     await safeRecordAdminAudit(dbClient, {
       actorId: callerTelegramId,
@@ -436,8 +496,16 @@ export default async function adminProvisionSecrets(input = {}, ctx = {}) {
     });
   }
 
+  if (!kvClient || typeof kvClient.get !== 'function' || typeof kvClient.set !== 'function') {
+    throw new EndpointError('Persistent KV store is unavailable.', {
+      code: 'SERVER_UNAVAILABLE',
+      reason: 'KV_CLIENT_MISSING',
+    });
+  }
+
   // ============================================================================
   // Action 1: Issue a One-Time Owner-Bound Provisioning Challenge (120s TTL)
+  //           + Return Non-Sensitive Current KV Status for Crash Recovery Detection
   // ============================================================================
   if (action === 'issueChallenge') {
     for (const k of Object.keys(input)) {
@@ -448,6 +516,17 @@ export default async function adminProvisionSecrets(input = {}, ctx = {}) {
         });
       }
     }
+
+    let existingConfigForStatus = null;
+    try {
+      existingConfigForStatus = await kvClient.get(TRIAL_SECRETS_KV_KEY, { consistent: true });
+    } catch {
+      throw new EndpointError('Failed to inspect existing KV configuration status.', {
+        code: 'KV_UNAVAILABLE',
+        reason: 'KV_READ_FAILED',
+      });
+    }
+    const currentConfigStatus = extractNonSensitiveConfigStatus(existingConfigForStatus);
 
     const challengeBytes = new Uint8Array(new ArrayBuffer(32));
     crypto.getRandomValues(challengeBytes);
@@ -475,6 +554,7 @@ export default async function adminProvisionSecrets(input = {}, ctx = {}) {
         ownerTelegramId: callerTelegramId,
         expiresAt: expiresAtIso,
         ttlSeconds: ADMIN_CHALLENGE_TTL_SECONDS,
+        currentConfigVersion: currentConfigStatus.configVersion,
       },
       createdAt: nowIso,
     });
@@ -485,6 +565,7 @@ export default async function adminProvisionSecrets(input = {}, ctx = {}) {
       challenge: challengeHex,
       expiresAt: expiresAtIso,
       ttlSeconds: ADMIN_CHALLENGE_TTL_SECONDS,
+      currentConfigStatus,
     };
   }
 
@@ -498,6 +579,16 @@ export default async function adminProvisionSecrets(input = {}, ctx = {}) {
         field: k,
       });
     }
+  }
+
+  if (
+    input.expectedConfigVersion !== undefined &&
+    (!Number.isInteger(input.expectedConfigVersion) || input.expectedConfigVersion < 0)
+  ) {
+    throw new EndpointError('expectedConfigVersion must be a non-negative integer.', {
+      code: 'INVALID_PAYLOAD_SCHEMA',
+      reason: 'INVALID_EXPECTED_CONFIG_VERSION',
+    });
   }
 
   const challenge = typeof input.challenge === 'string' ? input.challenge.trim().toLowerCase() : '';
@@ -580,31 +671,41 @@ export default async function adminProvisionSecrets(input = {}, ctx = {}) {
     });
   }
 
-  // 7. Read current KV configuration version (if any) and perform atomic single-key write to `kv`
-  if (!kvClient || typeof kvClient.get !== 'function' || typeof kvClient.set !== 'function') {
-    throw new EndpointError('Persistent KV store is unavailable.', {
-      code: 'SERVER_UNAVAILABLE',
-      reason: 'KV_CLIENT_MISSING',
-    });
-  }
-
-  let nextConfigVersion = 1;
+  // 7. Read current KV configuration version (if any), enforce strict version monotonicity
+  //    (never silently rolling back `configVersion` to 1 if an existing record is corrupt),
+  //    and perform an atomic Compare-And-Swap (`kv.compareAndSwap`) write to `kv`.
+  let existingConfig = null;
   try {
-    const existingConfig = await kvClient.get(TRIAL_SECRETS_KV_KEY, { consistent: true });
-    if (
-      existingConfig &&
-      typeof existingConfig === 'object' &&
-      Number.isInteger(existingConfig.configVersion) &&
-      existingConfig.configVersion >= 1
-    ) {
-      nextConfigVersion = existingConfig.configVersion + 1;
-    }
+    existingConfig = await kvClient.get(TRIAL_SECRETS_KV_KEY, { consistent: true });
   } catch {
     throw new EndpointError('Failed to inspect existing KV configuration version.', {
       code: 'KV_UNAVAILABLE',
       reason: 'KV_READ_FAILED',
     });
   }
+
+  const existingStatus = extractNonSensitiveConfigStatus(existingConfig);
+  if (
+    input.expectedConfigVersion !== undefined &&
+    existingStatus.configVersion !== input.expectedConfigVersion
+  ) {
+    await safeRecordAdminAudit(dbClient, {
+      actorId: callerTelegramId,
+      action: 'ADMIN_PROVISION_REJECTED_VERSION_MISMATCH',
+      metadata: {
+        expectedConfigVersion: input.expectedConfigVersion,
+        actualConfigVersion: existingStatus.configVersion,
+      },
+      createdAt: nowIso,
+    });
+    throw new EndpointError('KV configuration version does not match expectedConfigVersion.', {
+      code: 'CONFIG_VERSION_MISMATCH',
+      reason: 'EXPECTED_CONFIG_VERSION_MISMATCH',
+      actualConfigVersion: existingStatus.configVersion,
+    });
+  }
+
+  const nextConfigVersion = existingStatus.configVersion + 1;
 
   const kvRecordToPersist = {
     HANDOFF_HMAC_KEYS_JSON: JSON.stringify(normalizedHmacMap),
@@ -615,25 +716,46 @@ export default async function adminProvisionSecrets(input = {}, ctx = {}) {
     updatedByTelegramId: callerTelegramId,
   };
 
+  let casConflictDetected = false;
   try {
-    const written = await kvClient.set(TRIAL_SECRETS_KV_KEY, kvRecordToPersist);
-    if (!written) {
-      throw new Error('KV_SET_RETURNED_FALSE');
+    if (typeof kvClient.compareAndSwap === 'function') {
+      const casRes = await kvClient.compareAndSwap(
+        TRIAL_SECRETS_KV_KEY,
+        existingConfig ?? null,
+        kvRecordToPersist
+      );
+      if (!casRes || casRes.ok !== true) {
+        casConflictDetected = true;
+        throw new Error('KV_CAS_CONFLICT');
+      }
+    } else {
+      const written = await kvClient.set(TRIAL_SECRETS_KV_KEY, kvRecordToPersist);
+      if (!written) {
+        throw new Error('KV_SET_RETURNED_FALSE');
+      }
     }
   } catch {
     await safeRecordAdminAudit(dbClient, {
       actorId: callerTelegramId,
-      action: 'ADMIN_PROVISION_KV_WRITE_FAILED',
+      action: casConflictDetected
+        ? 'ADMIN_PROVISION_KV_CAS_CONFLICT'
+        : 'ADMIN_PROVISION_KV_WRITE_FAILED',
       metadata: {
         ownerTelegramId: callerTelegramId,
         activeHmacKids,
         trialRsaKeyId,
         attemptedConfigVersion: nextConfigVersion,
         timestamp: nowIso,
-        result: 'FAILED_KV_WRITE',
+        result: casConflictDetected ? 'FAILED_KV_CAS_CONFLICT' : 'FAILED_KV_WRITE',
       },
       createdAt: nowIso,
     });
+    if (casConflictDetected) {
+      throw new EndpointError('Concurrent KV modification detected; configuration version was not overwritten.', {
+        code: 'KV_CONCURRENT_MODIFICATION',
+        reason: 'KV_COMPARE_AND_SWAP_CONFLICT',
+      });
+    }
     throw new EndpointError('Failed to write cryptographic configuration to persistent KV.', {
       code: 'KV_WRITE_FAILED',
       reason: 'KV_PERSISTENCE_ERROR',
