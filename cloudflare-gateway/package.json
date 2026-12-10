@@ -1,0 +1,24 @@
+{
+  "name": "edge-license-gateway",
+  "version": "1.7.0",
+  "private": true,
+  "type": "module",
+  "description": "Stateless Cloudflare Workers HTTPS Gateway for EDGE LICENSE CENTER by AMIRBTC (Phase 1.7.0)",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "esbuild src/index.ts --bundle --format=esm --target=es2022 --platform=neutral --conditions=worker --outfile=dist/index.mjs",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "validate:wrangler": "wrangler deploy --dry-run --outdir=dist/wrangler-check",
+    "dev": "wrangler dev --env development",
+    "deploy:dev": "wrangler deploy --env development",
+    "deploy:prod": "wrangler deploy --env production"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250409.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1",
+    "wrangler": "^4.10.0"
+  }
+}

@@ -1,0 +1,72 @@
+# ============================================================================
+# EDGE LICENSE CENTER by AMIRBTC — Phase 1.7.0 Cloudflare Gateway
+# Worker Name: edge-license-gateway
+#
+# ARCHITECTURAL INVARIANTS (MANDATORY):
+# - Stateless HTTPS communication gateway ONLY.
+# - Telegram Serverless SQLite remains the sole authoritative source of truth.
+# - ZERO Cloudflare D1, R2, KV, or Durable Objects bindings are permitted.
+# - ZERO secrets, tokens, or credentials may ever be placed in this file.
+# - Commercial license activation remains DISABLED in Phase 1.7.0.
+#
+# Runtime secrets (when enabled in future phases) MUST be set exclusively via:
+#   wrangler secret put <SECRET_NAME> --env <environment>
+# ============================================================================
+
+name = "edge-license-gateway"
+main = "src/index.ts"
+compatibility_date = "2025-04-01"
+workers_dev = true
+send_metrics = false
+
+[vars]
+SERVICE_NAME = "edge-license-gateway"
+SERVICE_VERSION = "1.7.0"
+GATEWAY_PHASE = "1.7.0"
+ENVIRONMENT = "production"
+ALLOWED_ORIGINS = ""
+MAX_PAYLOAD_BYTES = "8192"
+MAX_TIMESTAMP_SKEW_SECONDS = "60"
+RATE_LIMIT_MAX_REQUESTS = "60"
+RATE_LIMIT_WINDOW_SECONDS = "60"
+TELEGRAM_CONNECTIVITY_STATUS = "unverified"
+COMMERCIAL_OPERATIONS_ENABLED = "false"
+ALLOW_INSECURE_LOCAL_HTTP = "false"
+
+# Isolated Development Environment
+[env.development]
+name = "edge-license-gateway-dev"
+workers_dev = true
+
+[env.development.vars]
+SERVICE_NAME = "edge-license-gateway"
+SERVICE_VERSION = "1.7.0"
+GATEWAY_PHASE = "1.7.0"
+ENVIRONMENT = "development"
+ALLOWED_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000"
+MAX_PAYLOAD_BYTES = "8192"
+MAX_TIMESTAMP_SKEW_SECONDS = "60"
+RATE_LIMIT_MAX_REQUESTS = "120"
+RATE_LIMIT_WINDOW_SECONDS = "60"
+TELEGRAM_CONNECTIVITY_STATUS = "unverified"
+COMMERCIAL_OPERATIONS_ENABLED = "false"
+ALLOW_INSECURE_LOCAL_HTTP = "true"
+
+# Isolated Production Environment (Commercial traffic remains disabled in Phase 1.7.0)
+[env.production]
+name = "edge-license-gateway"
+workers_dev = true
+
+[env.production.vars]
+SERVICE_NAME = "edge-license-gateway"
+SERVICE_VERSION = "1.7.0"
+GATEWAY_PHASE = "1.7.0"
+ENVIRONMENT = "production"
+ALLOWED_ORIGINS = ""
+MAX_PAYLOAD_BYTES = "8192"
+MAX_TIMESTAMP_SKEW_SECONDS = "60"
+RATE_LIMIT_MAX_REQUESTS = "60"
+RATE_LIMIT_WINDOW_SECONDS = "60"
+TELEGRAM_CONNECTIVITY_STATUS = "unverified"
+COMMERCIAL_OPERATIONS_ENABLED = "false"
+ALLOW_INSECURE_LOCAL_HTTP = "false"
