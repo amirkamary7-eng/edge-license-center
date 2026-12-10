@@ -1,0 +1,536 @@
+/**
+ * EDGE LICENSE CENTER by AMIRBTC — Phase 1.7.1 Step 1.1
+ * Local SQLite Verification Runtime for Telegram Serverless (`sdk` and `sdk/db`)
+ *
+ * Step 1.1 Hardening:
+ * - Enforces `PRAGMA foreign_keys = ON` on every SQLite connection.
+ * - Compiles `SCHEMA_FOREIGN_KEYS` into real SQLite `FOREIGN KEY (...) REFERENCES ...`
+ *   table constraints so relational integrity is strictly enforced at the engine level.
+ * - Replicates official `@tgcloud/cli@0.3.0` (`docs/tgcloud-sdk.md`) behavior:
+ *   1. `.references()` and `foreignKey()` throw at declaration time.
+ *   2. Query builders (`select`, `insert`, `update`, `delete`, `returning`) are both
+ *      directly awaitable (`then`able) and expose terminal `.run()`, `.all()`, `.get()`, `.values()`.
+ *   3. Exports `kv` and `EndpointError` from `'sdk'`.
+ */
+
+import Database from 'better-sqlite3';
+
+export interface ForeignKeyDeclaration {
+  childTable: string;
+  childColumn: string;
+  parentTable: string;
+  parentColumn: string;
+  onDelete?: 'RESTRICT' | 'CASCADE' | 'SET NULL' | 'NO ACTION' | string;
+  onUpdate?: 'RESTRICT' | 'CASCADE' | 'SET NULL' | 'NO ACTION' | string;
+}
+
+interface ColumnDef {
+  kind: 'column';
+  tableName?: string;
+  propName?: string;
+  sqlName: string;
+  sqlType: 'INTEGER' | 'TEXT';
+  isPrimaryKey: boolean;
+  isAutoIncrement: boolean;
+  isNotNull: boolean;
+  isUnique: boolean;
+  defaultValue?: string | number;
+}
+
+class ColumnBuilder implements ColumnDef {
+  public readonly kind = 'column' as const;
+  public tableName?: string;
+  public propName?: string;
+  public isPrimaryKey = false;
+  public isAutoIncrement = false;
+  public isNotNull = false;
+  public isUnique = false;
+  public defaultValue?: string | number;
+
+  constructor(
+    public readonly sqlName: string,
+    public readonly sqlType: 'INTEGER' | 'TEXT'
+  ) {}
+
+  primaryKey(opts?: { autoIncrement?: boolean }): this {
+    this.isPrimaryKey = true;
+    this.isAutoIncrement = Boolean(opts?.autoIncrement);
+    return this;
+  }
+
+  notNull(): this {
+    this.isNotNull = true;
+    return this;
+  }
+
+  unique(): this {
+    this.isUnique = true;
+    return this;
+  }
+
+  default(val: string | number): this {
+    this.defaultValue = val;
+    return this;
+  }
+
+  /**
+   * Matches official `tgcloud` SDK: `.references()` throws at declaration time.
+   */
+  references(): never {
+    throw new Error('TGCLOUD_SDK_ERROR: .references() is not supported in tgcloud schema.js');
+  }
+}
+
+export function integer(name: string): ColumnBuilder {
+  return new ColumnBuilder(name, 'INTEGER');
+}
+
+export function text(name: string): ColumnBuilder {
+  return new ColumnBuilder(name, 'TEXT');
+}
+
+export function unique(name: string) {
+  return {
+    on: (...cols: ColumnDef[]) => ({
+      kind: 'unique_constraint' as const,
+      name,
+      columns: cols.map((c) => c.sqlName),
+    }),
+  };
+}
+
+export function index(name: string) {
+  return {
+    on: (...cols: ColumnDef[]) => ({
+      kind: 'index_constraint' as const,
+      name,
+      columns: cols.map((c) => c.sqlName),
+    }),
+  };
+}
+
+export function foreignKey(): never {
+  throw new Error('TGCLOUD_SDK_ERROR: foreignKey() is not supported in tgcloud schema.js');
+}
+
+export interface TableSchema {
+  __tableName: string;
+  __columns: Record<string, ColumnBuilder>;
+  __constraints: Array<{
+    kind: 'unique_constraint' | 'index_constraint';
+    name: string;
+    columns: string[];
+  }>;
+  [prop: string]: unknown;
+}
+
+export function table(
+  tableName: string,
+  columns: Record<string, ColumnBuilder>,
+  extraBuilder?: (t: Record<string, ColumnBuilder>) => Record<
+    string,
+    {
+      kind: 'unique_constraint' | 'index_constraint';
+      name: string;
+      columns: string[];
+    }
+  >
+): TableSchema {
+  for (const [prop, col] of Object.entries(columns)) {
+    col.tableName = tableName;
+    col.propName = prop;
+  }
+  const extraObj = extraBuilder ? extraBuilder(columns) : {};
+  const constraints = Object.values(extraObj);
+
+  const schemaObj: TableSchema = {
+    __tableName: tableName,
+    __columns: columns,
+    __constraints: constraints,
+  };
+  for (const [prop, col] of Object.entries(columns)) {
+    schemaObj[prop] = col;
+  }
+  return schemaObj;
+}
+
+export interface WhereCondition {
+  sql: string;
+  params: unknown[];
+}
+
+export function eq(col: ColumnDef, value: unknown): WhereCondition {
+  return {
+    sql: `"${col.sqlName}" = ?`,
+    params: [value],
+  };
+}
+
+export function and(...conditions: WhereCondition[]): WhereCondition {
+  return {
+    sql: `(${conditions.map((c) => c.sql).join(' AND ')})`,
+    params: conditions.flatMap((c) => c.params),
+  };
+}
+
+export function or(...conditions: WhereCondition[]): WhereCondition {
+  return {
+    sql: `(${conditions.map((c) => c.sql).join(' OR ')})`,
+    params: conditions.flatMap((c) => c.params),
+  };
+}
+
+export class EndpointError extends Error {
+  public readonly type = 'ENDPOINT_ERROR';
+  public readonly description: string;
+  public readonly parameters: Record<string, unknown>;
+
+  constructor(description: string, parameters: Record<string, unknown> = {}) {
+    if (typeof description !== 'string') {
+      throw new TypeError('EndpointError description must be a string');
+    }
+    if (
+      parameters === null ||
+      typeof parameters !== 'object' ||
+      Array.isArray(parameters)
+    ) {
+      throw new TypeError('EndpointError parameters must be a plain object');
+    }
+    super(description);
+    this.name = 'EndpointError';
+    this.description = description;
+    this.parameters = parameters;
+  }
+}
+
+function mapSqlRowToProps(
+  tableSchema: TableSchema,
+  sqlRow: Record<string, unknown>
+): Record<string, unknown> {
+  const mapped: Record<string, unknown> = {};
+  for (const [prop, col] of Object.entries(tableSchema.__columns)) {
+    mapped[prop] = sqlRow[col.sqlName];
+  }
+  return mapped;
+}
+
+export { table as sqliteTable };
+
+export function createTgcloudKvMock() {
+  const store = new Map<string, unknown>();
+  return {
+    __rawStore: store,
+    async get(key: string, _options?: { consistent?: boolean }): Promise<unknown> {
+      if (typeof key !== 'string' || !key) {
+        throw new TypeError('KV key must be a non-empty string');
+      }
+      const val = store.get(key);
+      return val === undefined ? null : structuredClone(val);
+    },
+    async set(key: string, value: unknown): Promise<boolean> {
+      if (typeof key !== 'string' || !key) {
+        throw new TypeError('KV key must be a non-empty string');
+      }
+      store.set(key, JSON.parse(JSON.stringify(value)));
+      return true;
+    },
+    async del(key: string): Promise<boolean> {
+      return store.delete(key);
+    },
+    async delete(key: string): Promise<boolean> {
+      return store.delete(key);
+    },
+  };
+}
+
+export const createTgcloudKvStore = createTgcloudKvMock;
+
+export function createTgcloudSqliteClient(sqlite: Database.Database) {
+  // Step 1.1 Requirement: strictly enable PRAGMA foreign_keys = ON
+  sqlite.pragma('foreign_keys = ON');
+
+  return {
+    __rawSqlite: sqlite,
+
+    getForeignKeyPragma(): number {
+      return Number(sqlite.pragma('foreign_keys', { simple: true }));
+    },
+
+    checkForeignKeys(): unknown[] {
+      return sqlite.pragma('foreign_key_check') as unknown[];
+    },
+
+    applySchema(
+      tables: TableSchema[],
+      foreignKeys: readonly ForeignKeyDeclaration[] = []
+    ): void {
+      sqlite.pragma('foreign_keys = ON');
+
+      for (const tbl of tables) {
+        const colDefs: string[] = [];
+        for (const col of Object.values(tbl.__columns)) {
+          let def = `"${col.sqlName}" ${col.sqlType}`;
+          if (col.isPrimaryKey) {
+            def += ' PRIMARY KEY';
+            if (col.isAutoIncrement) {
+              def += ' AUTOINCREMENT';
+            }
+          }
+          if (col.isNotNull) {
+            def += ' NOT NULL';
+          }
+          if (col.isUnique && !col.isPrimaryKey) {
+            def += ' UNIQUE';
+          }
+          if (col.defaultValue !== undefined) {
+            const formatted =
+              typeof col.defaultValue === 'string'
+                ? `'${col.defaultValue.replace(/'/g, "''")}'`
+                : String(col.defaultValue);
+            def += ` DEFAULT ${formatted}`;
+          }
+          colDefs.push(def);
+        }
+
+        const tableFks = foreignKeys.filter((fk) => fk.childTable === tbl.__tableName);
+        for (const fk of tableFks) {
+          const onDelete = fk.onDelete ?? 'RESTRICT';
+          const onUpdate = fk.onUpdate ?? 'RESTRICT';
+          colDefs.push(
+            `FOREIGN KEY ("${fk.childColumn}") REFERENCES "${fk.parentTable}"("${fk.parentColumn}") ON DELETE ${onDelete} ON UPDATE ${onUpdate}`
+          );
+        }
+
+        sqlite.exec(`CREATE TABLE IF NOT EXISTS "${tbl.__tableName}" (${colDefs.join(', ')});`);
+
+        for (const constraint of tbl.__constraints) {
+          const colsSql = constraint.columns.map((c) => `"${c}"`).join(', ');
+          if (constraint.kind === 'unique_constraint') {
+            sqlite.exec(
+              `CREATE UNIQUE INDEX IF NOT EXISTS "${constraint.name}" ON "${tbl.__tableName}" (${colsSql});`
+            );
+          } else {
+            sqlite.exec(
+              `CREATE INDEX IF NOT EXISTS "${constraint.name}" ON "${tbl.__tableName}" (${colsSql});`
+            );
+          }
+        }
+      }
+    },
+
+    insert(tbl: TableSchema) {
+      let rowValues: Record<string, unknown> = {};
+      let ignoreConflict = false;
+      let withReturning = false;
+
+      const executeInsert = () => {
+        const sqlColNames: string[] = [];
+        const placeholders: string[] = [];
+        const bindValues: unknown[] = [];
+
+        for (const [prop, col] of Object.entries(tbl.__columns)) {
+          if (rowValues[prop] !== undefined) {
+            sqlColNames.push(`"${col.sqlName}"`);
+            placeholders.push('?');
+            bindValues.push(rowValues[prop]);
+          }
+        }
+
+        const conflictClause = ignoreConflict ? ' ON CONFLICT DO NOTHING' : '';
+        const returningClause = withReturning ? ' RETURNING *' : '';
+        const sql = `INSERT INTO "${tbl.__tableName}" (${sqlColNames.join(', ')}) VALUES (${placeholders.join(', ')})${conflictClause}${returningClause}`;
+
+        const stmt = sqlite.prepare(sql);
+        if (withReturning) {
+          const rows = stmt.all(...bindValues) as Array<Record<string, unknown>>;
+          return rows.map((r) => mapSqlRowToProps(tbl, r));
+        }
+        const info = stmt.run(...bindValues);
+        return {
+          rowsAffected: info.changes,
+          lastInsertRowid: Number(info.lastInsertRowid),
+          rows: [],
+        };
+      };
+
+      const builder = {
+        values(vals: Record<string, unknown>) {
+          rowValues = vals;
+          return builder;
+        },
+        onConflictDoNothing() {
+          ignoreConflict = true;
+          return builder;
+        },
+        returning() {
+          withReturning = true;
+          return builder;
+        },
+        async run() {
+          return executeInsert();
+        },
+        then<TResult1 = unknown, TResult2 = never>(
+          onfulfilled?: ((value: any) => TResult1 | PromiseLike<TResult1>) | null,
+          onrejected?: ((reason: any) => TResult2 | PromiseLike<TResult2>) | null
+        ): Promise<TResult1 | TResult2> {
+          return Promise.resolve()
+            .then(() => executeInsert())
+            .then(onfulfilled, onrejected);
+        },
+      };
+
+      return builder;
+    },
+
+    select() {
+      let targetTable: TableSchema | null = null;
+      let whereCond: WhereCondition | null = null;
+
+      const runAll = () => {
+        if (!targetTable) {
+          throw new Error('SELECT_MISSING_TABLE');
+        }
+        const whereClause = whereCond ? ` WHERE ${whereCond.sql}` : '';
+        const sql = `SELECT * FROM "${targetTable.__tableName}"${whereClause}`;
+        const rows = sqlite
+          .prepare(sql)
+          .all(...(whereCond ? whereCond.params : [])) as Array<Record<string, unknown>>;
+        return rows.map((r) => mapSqlRowToProps(targetTable!, r));
+      };
+
+      const builder = {
+        from(tbl: TableSchema) {
+          targetTable = tbl;
+          return builder;
+        },
+        where(cond: WhereCondition) {
+          whereCond = cond;
+          return builder;
+        },
+        async all() {
+          return runAll();
+        },
+        async get() {
+          const rows = runAll();
+          return rows[0] ?? null;
+        },
+        async values() {
+          const rows = runAll();
+          return rows.map((r) => Object.values(r));
+        },
+        then<TResult1 = unknown, TResult2 = never>(
+          onfulfilled?: ((value: any) => TResult1 | PromiseLike<TResult1>) | null,
+          onrejected?: ((reason: any) => TResult2 | PromiseLike<TResult2>) | null
+        ): Promise<TResult1 | TResult2> {
+          return Promise.resolve()
+            .then(() => runAll())
+            .then(onfulfilled, onrejected);
+        },
+      };
+
+      return builder;
+    },
+
+    delete(tbl: TableSchema) {
+      let whereCond: WhereCondition | null = null;
+      let withReturning = false;
+
+      const executeDelete = () => {
+        const whereClause = whereCond ? ` WHERE ${whereCond.sql}` : '';
+        const returningClause = withReturning ? ' RETURNING *' : '';
+        const sql = `DELETE FROM "${tbl.__tableName}"${whereClause}${returningClause}`;
+        const stmt = sqlite.prepare(sql);
+        if (withReturning) {
+          const rows = stmt.all(...(whereCond ? whereCond.params : [])) as Array<
+            Record<string, unknown>
+          >;
+          return rows.map((r) => mapSqlRowToProps(tbl, r));
+        }
+        const info = stmt.run(...(whereCond ? whereCond.params : []));
+        return {
+          rowsAffected: info.changes,
+          lastInsertRowid: 0,
+          rows: [],
+        };
+      };
+
+      const builder = {
+        where(cond: WhereCondition) {
+          whereCond = cond;
+          return builder;
+        },
+        returning() {
+          withReturning = true;
+          return builder;
+        },
+        async run() {
+          return executeDelete();
+        },
+        then<TResult1 = unknown, TResult2 = never>(
+          onfulfilled?: ((value: any) => TResult1 | PromiseLike<TResult1>) | null,
+          onrejected?: ((reason: any) => TResult2 | PromiseLike<TResult2>) | null
+        ): Promise<TResult1 | TResult2> {
+          return Promise.resolve()
+            .then(() => executeDelete())
+            .then(onfulfilled, onrejected);
+        },
+      };
+
+      return builder;
+    },
+
+    update(tbl: TableSchema) {
+      let updateValues: Record<string, unknown> = {};
+      let whereCond: WhereCondition | null = null;
+
+      const executeUpdate = () => {
+        const setParts: string[] = [];
+        const bindValues: unknown[] = [];
+        for (const [prop, col] of Object.entries(tbl.__columns)) {
+          if (updateValues[prop] !== undefined) {
+            setParts.push(`"${col.sqlName}" = ?`);
+            bindValues.push(updateValues[prop]);
+          }
+        }
+        const whereClause = whereCond ? ` WHERE ${whereCond.sql}` : '';
+        const sql = `UPDATE "${tbl.__tableName}" SET ${setParts.join(', ')}${whereClause}`;
+        const info = sqlite
+          .prepare(sql)
+          .run(...bindValues, ...(whereCond ? whereCond.params : []));
+        return {
+          rowsAffected: info.changes,
+          lastInsertRowid: 0,
+          rows: [],
+        };
+      };
+
+      const builder = {
+        set(vals: Record<string, unknown>) {
+          updateValues = vals;
+          return builder;
+        },
+        where(cond: WhereCondition) {
+          whereCond = cond;
+          return builder;
+        },
+        async run() {
+          return executeUpdate();
+        },
+        then<TResult1 = unknown, TResult2 = never>(
+          onfulfilled?: ((value: any) => TResult1 | PromiseLike<TResult1>) | null,
+          onrejected?: ((reason: any) => TResult2 | PromiseLike<TResult2>) | null
+        ): Promise<TResult1 | TResult2> {
+          return Promise.resolve()
+            .then(() => executeUpdate())
+            .then(onfulfilled, onrejected);
+        },
+      };
+
+      return builder;
+    },
+  };
+}
+
+const defaultMemoryDb = new Database(':memory:');
+export const db = createTgcloudSqliteClient(defaultMemoryDb);
+export const kv = createTgcloudKvMock();

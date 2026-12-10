@@ -1,0 +1,12 @@
+{
+  // ============================================================================
+  // EDGE LICENSE CENTER by AMIRBTC (@EDGE_LicenceBot)
+  // Telegram Serverless (tgcloud) Configuration — Phase 1.7.1 Step 1.1
+  //
+  // Validated against official `@tgcloud/cli@0.3.0` (`schema/tgcloud.json`):
+  // - `additionalProperties: false` allows only `$schema`, `static`, and `schedules`.
+  // - Zero secrets or credentials may be placed in this file.
+  // ============================================================================
+  "$schema": "./node_modules/@tgcloud/cli/schema/tgcloud.json",
+  "schedules": {}
+}
