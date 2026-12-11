@@ -1,4 +1,9 @@
-import type { GatewayClientRequestBody, GatewayErrorCode, GatewayRequestAction } from './types';
+import type {
+  GatewayClientRequestBody,
+  GatewayErrorCode,
+  GatewayRequestAction,
+  TrialHandoffRequestBody,
+} from './types';
 
 export class GatewayHttpError extends Error {
   constructor(
@@ -210,5 +215,57 @@ export function validateGatewayClientRequestBody(
     deviceId,
     clientVersion,
     ...(payload !== undefined ? { payload } : {}),
+  };
+}
+
+/**
+ * Validates POST /api/v1/trial/handoff request bodies with a strict field allowlist.
+ * Explicitly rejects any client-supplied Telegram user ID, initData, fp160, kid, exp,
+ * attemptId, or other unexpected fields so the Worker never trusts untrusted identity claims.
+ */
+export function validateTrialHandoffRequestBody(
+  rawObj: Record<string, unknown>
+): TrialHandoffRequestBody {
+  const allowedKeys = new Set(['purpose', 'deviceId', 'clientVersion']);
+  for (const key of Object.keys(rawObj)) {
+    if (!allowedKeys.has(key)) {
+      throw new GatewayHttpError(
+        400,
+        'MALFORMED_REQUEST',
+        `Unexpected request field: ${key}.`
+      );
+    }
+  }
+
+  if (rawObj.purpose !== 'trial_activation') {
+    throw new GatewayHttpError(
+      400,
+      'MALFORMED_REQUEST',
+      'Field "purpose" must be "trial_activation".'
+    );
+  }
+
+  const deviceId = rawObj.deviceId;
+  if (typeof deviceId !== 'string' || !DEVICE_ID_REGEX.test(deviceId)) {
+    throw new GatewayHttpError(
+      400,
+      'MALFORMED_REQUEST',
+      'Field "deviceId" must be 8-128 characters using letters, numbers, ".", "_", ":", or "-".'
+    );
+  }
+
+  const clientVersion = rawObj.clientVersion;
+  if (typeof clientVersion !== 'string' || !CLIENT_VERSION_REGEX.test(clientVersion)) {
+    throw new GatewayHttpError(
+      400,
+      'MALFORMED_REQUEST',
+      'Field "clientVersion" must follow semantic versioning (e.g. 1.0.0).'
+    );
+  }
+
+  return {
+    purpose: 'trial_activation',
+    deviceId,
+    clientVersion,
   };
 }

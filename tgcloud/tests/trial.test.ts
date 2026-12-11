@@ -1,18 +1,19 @@
 import Database from 'better-sqlite3';
-import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import activateTrial, {
   TRIAL_SECRETS_CACHE_TTL_MS,
   TRIAL_SECRETS_KV_KEY,
   TRIAL_SECRETS_REFRESH_COOLDOWN_MS,
   clearTrialSecretsCache,
 } from '../endpoints/activateTrial.js';
+import * as adminProvisionModule from '../endpoints/adminProvisionSecrets.js';
 import adminProvisionSecrets, {
   ADMIN_AUTH_DATE_MAX_AGE_SECONDS,
   ADMIN_AUTH_DATE_MAX_FUTURE_SKEW_SECONDS,
   ADMIN_CHALLENGE_TTL_SECONDS,
   ADMIN_MAX_PAYLOAD_BYTES,
   ADMIN_OWNER_KV_KEY,
-  setConfiguredBackendOwnerTelegramId,
+  ConfiguredBackendOwnerTelegramId,
 } from '../endpoints/adminProvisionSecrets.js';
 import {
   HANDOFF_HMAC_KEY_BYTE_LENGTH,
@@ -43,6 +44,7 @@ import {
   eq,
   foreignKey,
   integer,
+  setActiveTestSdkRuntime,
   sqliteTable,
   text,
 } from '../testing/tgcloudSqliteRuntime.js';
@@ -114,7 +116,20 @@ beforeAll(async () => {
   rsaKeyV2PublicPem = v2.publicKeyPem;
 });
 
-function createFreshTestContext(nowMs = BASE_NOW_MS) {
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(BASE_NOW_MS);
+  clearTrialSecretsCache();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+function createFreshTestContext(
+  nowMs = BASE_NOW_MS,
+  opts: { seedSecrets?: boolean } = {}
+) {
   const rawSqlite = new Database(':memory:');
   const dbClient = createTgcloudSqliteClient(rawSqlite);
   dbClient.applySchema(
@@ -132,6 +147,17 @@ function createFreshTestContext(nowMs = BASE_NOW_MS) {
     TRIAL_RSA_PRIVATE_KEY_PEM: rsaKeyV1PrivatePem,
     TRIAL_RSA_KEY_ID: 'edge-trial-rsa-v1',
   };
+
+  if (opts.seedSecrets !== false) {
+    kvStore.__rawStore.set(TRIAL_SECRETS_KV_KEY, {
+      ...env,
+      configVersion: 1,
+    });
+  }
+
+  clearTrialSecretsCache();
+  setActiveTestSdkRuntime({ db: dbClient, kv: kvStore });
+  vi.setSystemTime(nowMs);
 
   return { rawSqlite, dbClient, kvStore, env, nowMs };
 }
@@ -209,9 +235,6 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
     const res = await activateTrial(
       {},
       {
-        db: ctxState.dbClient,
-        env: ctxState.env,
-        now: () => BASE_NOW_MS,
         initData: { user: { id: 7001, first_name: 'ProtectedUser' }, start_param: handoff.token },
       }
     );
@@ -237,7 +260,7 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
   });
 
   it('fails closed BEFORE any database write if RSA private key or HMAC secret is invalid, and supports best-effort compensating cleanup on post-insert faults', async () => {
-    const ctxState = createFreshTestContext();
+    const ctxState = createFreshTestContext(BASE_NOW_MS, { seedSecrets: false });
     const dev = await generateAndroidDeviceFp160();
 
     const handoff = await issueCompactHandoffToken({
@@ -248,17 +271,16 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
     });
 
     // 1. Corrupted RSA private key PEM is caught in preflight validation BEFORE any DB row (or nonce) is written
-    const brokenEnv = {
+    await ctxState.kvStore.set(TRIAL_SECRETS_KV_KEY, {
       ...ctxState.env,
-      TRIAL_RSA_PRIVATE_KEY_PEM: '-----BEGIN PRIVATE KEY-----\nINVALID_DER_PAYLOAD\n-----END PRIVATE KEY-----',
-    };
+      TRIAL_RSA_PRIVATE_KEY_PEM:
+        '-----BEGIN PRIVATE KEY-----\nINVALID_DER_PAYLOAD\n-----END PRIVATE KEY-----',
+    });
+    clearTrialSecretsCache();
 
     const preflightFailedRes = await activateTrial(
       {},
       {
-        db: ctxState.dbClient,
-        env: brokenEnv,
-        now: () => BASE_NOW_MS,
         initData: {
           user: { id: 88001, username: 'preflight_user', first_name: 'Preflight' },
           start_param: handoff.token,
@@ -275,16 +297,42 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
     expect(await ctxState.dbClient.select().from(users).all()).toHaveLength(0);
     expect(await ctxState.dbClient.select().from(requestNonces).all()).toHaveLength(0);
 
-    // 2. If a runtime fault occurs AFTER `trial_activations` and `devices` inserts, best-effort compensating cleanup runs
+    // 2. If a runtime fault occurs AFTER `trial_activations` insert (during `devices` insert),
+    //    best-effort compensating cleanup runs without requiring any production ctx fault hook.
+    await ctxState.kvStore.set(TRIAL_SECRETS_KV_KEY, {
+      ...ctxState.env,
+      configVersion: 1,
+    });
+    clearTrialSecretsCache();
+
+    const faultInjectedDb = {
+      ...ctxState.dbClient,
+      insert(tbl: typeof devices) {
+        if (tbl.__tableName === 'devices') {
+          const failingBuilder = {
+            values() {
+              return failingBuilder;
+            },
+            onConflictDoNothing() {
+              return failingBuilder;
+            },
+            returning() {
+              return failingBuilder;
+            },
+            async run() {
+              throw new Error('SIMULATED_POST_INSERT_FAULT');
+            },
+          };
+          return failingBuilder;
+        }
+        return ctxState.dbClient.insert(tbl);
+      },
+    };
+    setActiveTestSdkRuntime({ db: faultInjectedDb });
+
     const postInsertFaultRes = await activateTrial(
       {},
       {
-        db: ctxState.dbClient,
-        env: ctxState.env,
-        now: () => BASE_NOW_MS,
-        simulateFaultAfterTrialInsert: async () => {
-          throw new Error('SIMULATED_POST_INSERT_FAULT');
-        },
         initData: {
           user: { id: 88001, username: 'preflight_user', first_name: 'Preflight' },
           start_param: handoff.token,
@@ -302,13 +350,13 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
     expect(await ctxState.dbClient.select().from(requestNonces).all()).toHaveLength(0);
     expect(ctxState.dbClient.checkForeignKeys()).toHaveLength(0);
 
-    // 3. Clean retry succeeds
+    // 3. Clean retry succeeds once normal SDK DB client is restored
+    setActiveTestSdkRuntime({ db: ctxState.dbClient });
+    vi.setSystemTime(BASE_NOW_MS + 1000);
+
     const retryRes = await activateTrial(
       {},
       {
-        db: ctxState.dbClient,
-        env: ctxState.env,
-        now: () => BASE_NOW_MS + 1000,
         initData: {
           user: { id: 88001, username: 'preflight_user', first_name: 'Preflight' },
           start_param: handoff.token,
@@ -370,12 +418,10 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
       secretKey: TEST_HANDOFF_SECRET_V0,
     });
 
+    vi.setSystemTime(retrySec * 1000);
     const reconciledRes = await activateTrial(
       {},
       {
-        db: ctxState.dbClient,
-        env: ctxState.env,
-        now: () => retrySec * 1000,
         initData: {
           user: { id: 89001, username: 'crashed_isolate_user', first_name: 'CrashTest' },
           start_param: retryHandoff.token,
@@ -399,8 +445,7 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
   });
 
   it('loads signing secrets from official tgcloud persistent kv store, caches for 60s, invalidates on rotated kid, and ignores process.env when kv is empty', async () => {
-    clearTrialSecretsCache();
-    const ctxState = createFreshTestContext();
+    const ctxState = createFreshTestContext(BASE_NOW_MS, { seedSecrets: false });
     const dev1 = await generateAndroidDeviceFp160();
     const dev2 = await generateAndroidDeviceFp160();
 
@@ -418,9 +463,6 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
       const noKvRes = await activateTrial(
         {},
         {
-          db: ctxState.dbClient,
-          kv: ctxState.kvStore,
-          now: () => BASE_NOW_MS,
           initData: {
             user: { id: 99001, first_name: 'KvSecretUser' },
             start_param: handoffV0.token,
@@ -444,9 +486,6 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
     const resV0 = await activateTrial(
       {},
       {
-        db: ctxState.dbClient,
-        kv: ctxState.kvStore,
-        now: () => BASE_NOW_MS,
         initData: {
           user: { id: 99001, first_name: 'KvSecretUser1' },
           start_param: handoffV0.token,
@@ -475,12 +514,10 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
       secretKey: TEST_HANDOFF_SECRET_V1,
     });
 
+    vi.setSystemTime(BASE_NOW_MS + Math.min(10_000, TRIAL_SECRETS_CACHE_TTL_MS / 2));
     const resV1 = await activateTrial(
       {},
       {
-        db: ctxState.dbClient,
-        kv: ctxState.kvStore,
-        now: () => BASE_NOW_MS + Math.min(10_000, TRIAL_SECRETS_CACHE_TTL_MS / 2),
         initData: {
           user: { id: 99002, first_name: 'KvSecretUser2' },
           start_param: handoffV1.token,
@@ -492,8 +529,7 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
   });
 
   it('[Step 1.2.2 KV Cache Refresh Abuse Resistance] bounds consistent KV refreshes with single-flight deduplication and a 10s cooldown, and fails closed if refresh fails', async () => {
-    clearTrialSecretsCache();
-    const ctxState = createFreshTestContext();
+    const ctxState = createFreshTestContext(BASE_NOW_MS, { seedSecrets: false });
     const devA = await generateAndroidDeviceFp160();
 
     let regularGetCount = 0;
@@ -513,6 +549,8 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
         return ctxState.kvStore.get(key);
       },
     };
+    setActiveTestSdkRuntime({ db: ctxState.dbClient, kv: instrumentedKv });
+    clearTrialSecretsCache();
 
     // Provision only kid=0 in KV and warm the 60s cache at t0
     await ctxState.kvStore.set(TRIAL_SECRETS_KV_KEY, {
@@ -531,9 +569,6 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
     const warmRes = await activateTrial(
       {},
       {
-        db: ctxState.dbClient,
-        kv: instrumentedKv,
-        now: () => BASE_NOW_MS,
         initData: { user: { id: 91001, first_name: 'WarmCacheUser' }, start_param: validToken0.token },
       }
     );
@@ -555,14 +590,12 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
       )
     );
 
+    vi.setSystemTime(BASE_NOW_MS + 1000);
     const floodResults = await Promise.all(
       unknownKidTokens.map((tok, idx) =>
         activateTrial(
           {},
           {
-            db: ctxState.dbClient,
-            kv: instrumentedKv,
-            now: () => BASE_NOW_MS + 1000,
             initData: { user: { id: 92000 + idx, first_name: `Flood${idx}` }, start_param: tok.token },
           }
         )
@@ -584,12 +617,10 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
       fp160Hex: devA.fp160Hex,
       secretKey: TEST_HANDOFF_SECRET_V1,
     });
+    vi.setSystemTime(BASE_NOW_MS + 3000);
     const cooldownRes = await activateTrial(
       {},
       {
-        db: ctxState.dbClient,
-        kv: instrumentedKv,
-        now: () => BASE_NOW_MS + 3000,
         initData: { user: { id: 93001, first_name: 'CooldownTest' }, start_param: cooldownTok.token },
       }
     );
@@ -600,12 +631,10 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
     // 3. After the 10s cooldown elapses (t0 + 1000 + TRIAL_SECRETS_REFRESH_COOLDOWN_MS + 100),
     // simulate a KV failure on refresh and confirm it fails closed (`SERVER_UNAVAILABLE`) and clears the cache.
     shouldFailRefresh = true;
+    vi.setSystemTime(BASE_NOW_MS + 1000 + TRIAL_SECRETS_REFRESH_COOLDOWN_MS + 100);
     const failedRefreshRes = await activateTrial(
       {},
       {
-        db: ctxState.dbClient,
-        kv: instrumentedKv,
-        now: () => BASE_NOW_MS + 1000 + TRIAL_SECRETS_REFRESH_COOLDOWN_MS + 100,
         initData: { user: { id: 93002, first_name: 'FailedRefresh' }, start_param: cooldownTok.token },
       }
     );
@@ -863,9 +892,6 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
     });
 
     const ctx = {
-      db: ctxState.dbClient,
-      env: ctxState.env,
-      now: () => BASE_NOW_MS,
       initData: {
         user: { id: 9001001, username: 'amir_edge_user', first_name: 'Amir' },
         start_param: handoff.token,
@@ -908,9 +934,6 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
     const initialRes = await activateTrial(
       {},
       {
-        db: ctxState.dbClient,
-        env: ctxState.env,
-        now: () => BASE_NOW_MS,
         initData: {
           user: { id: 9002002, username: 'recovery_user', first_name: 'Recovery' },
           start_param: handoff1.token,
@@ -929,12 +952,10 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       secretKey: TEST_HANDOFF_SECRET_V0,
     });
 
+    vi.setSystemTime(retryNowSec * 1000);
     const recoveredRes = await activateTrial(
       {},
       {
-        db: ctxState.dbClient,
-        env: ctxState.env,
-        now: () => retryNowSec * 1000,
         initData: {
           user: { id: 9002002, username: 'recovery_user', first_name: 'Recovery' },
           start_param: handoff2.token,
@@ -980,9 +1001,6 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
     const res1 = await activateTrial(
       {},
       {
-        db: ctxState.dbClient,
-        env: ctxState.env,
-        now: () => BASE_NOW_MS,
         initData: { user: { id: 11111, first_name: 'UserOne' }, start_param: t1.token },
       }
     );
@@ -995,12 +1013,10 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       fp160Hex: dev2.fp160Hex,
       secretKey: TEST_HANDOFF_SECRET_V0,
     });
+    vi.setSystemTime(BASE_NOW_MS + 5000);
     const sameUserNewDevice = await activateTrial(
       {},
       {
-        db: ctxState.dbClient,
-        env: ctxState.env,
-        now: () => BASE_NOW_MS + 5000,
         initData: { user: { id: 11111, first_name: 'UserOne' }, start_param: t2.token },
       }
     );
@@ -1015,12 +1031,10 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       fp160Hex: dev1.fp160Hex,
       secretKey: TEST_HANDOFF_SECRET_V0,
     });
+    vi.setSystemTime(BASE_NOW_MS + 10000);
     const newUserSameDevice = await activateTrial(
       {},
       {
-        db: ctxState.dbClient,
-        env: ctxState.env,
-        now: () => BASE_NOW_MS + 10000,
         initData: { user: { id: 22222, first_name: 'UserTwo' }, start_param: t3.token },
       }
     );
@@ -1062,18 +1076,13 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
     const resA = await activateTrial(
       {},
       {
-        db: ctxState.dbClient,
-        env: ctxState.env,
-        now: () => BASE_NOW_MS,
         initData: { user: { id: 30001, first_name: 'Alice' }, start_param: tokA.token },
       }
     );
+    vi.setSystemTime(BASE_NOW_MS + 1000);
     const resB = await activateTrial(
       {},
       {
-        db: ctxState.dbClient,
-        env: ctxState.env,
-        now: () => BASE_NOW_MS + 1000,
         initData: { user: { id: 30002, first_name: 'Bob' }, start_param: tokB.token },
       }
     );
@@ -1091,12 +1100,10 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       fp160Hex: devB.fp160Hex,
       secretKey: TEST_HANDOFF_SECRET_V0,
     });
+    vi.setSystemTime(BASE_NOW_MS + 2000);
     const resCross = await activateTrial(
       {},
       {
-        db: ctxState.dbClient,
-        env: ctxState.env,
-        now: () => BASE_NOW_MS + 2000,
         initData: { user: { id: 30001, first_name: 'Alice' }, start_param: tokCross.token },
       }
     );
@@ -1128,9 +1135,6 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
         activateTrial(
           {},
           {
-            db: ctxState.dbClient,
-            env: ctxState.env,
-            now: () => BASE_NOW_MS,
             initData: {
               user: { id: 44444, username: 'concurrent_same_user', first_name: 'SameUser' },
               start_param: tok.token,
@@ -1176,9 +1180,6 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
         return activateTrial(
           {},
           {
-            db: ctxState.dbClient,
-            env: ctxState.env,
-            now: () => BASE_NOW_MS,
             initData: {
               user: { id: 50000 + idx, first_name: `Racer${idx}` },
               start_param: tok.token,
@@ -1212,9 +1213,6 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
         return activateTrial(
           {},
           {
-            db: ctxState.dbClient,
-            env: ctxState.env,
-            now: () => BASE_NOW_MS,
             initData: {
               user: { id: winningTelegramId, first_name: 'WinnerTryingMoreDevices' },
               start_param: tok.token,
@@ -1317,26 +1315,22 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       },
     };
 
+    setActiveTestSdkRuntime({ db: barrierDbClient, kv: ctxState.kvStore });
     const [resA, resB] = await Promise.all([
       activateTrial(
         {},
         {
-          db: barrierDbClient,
-          env: ctxState.env,
-          now: () => BASE_NOW_MS,
           initData: { user: { id: 60001, first_name: 'BarrierUserA' }, start_param: tokUserA.token },
         }
       ),
       activateTrial(
         {},
         {
-          db: barrierDbClient,
-          env: ctxState.env,
-          now: () => BASE_NOW_MS,
           initData: { user: { id: 60002, first_name: 'BarrierUserB' }, start_param: tokUserB.token },
         }
       ),
     ]);
+    setActiveTestSdkRuntime({ db: ctxState.dbClient, kv: ctxState.kvStore });
 
     // Confirm both racers genuinely inserted into `users` at the barrier before either inserted into `trial_activations`
     expect(usersInsertedInRace).toBe(2);
@@ -1371,13 +1365,14 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
   // Phase 1.7.1 Step 1.2.4 — Owner-Authenticated Secret Provisioning Endpoint
   // ============================================================================
   describe('Phase 1.7.1 Step 1.2.4 — Owner-Authenticated Secret Provisioning Endpoint (adminProvisionSecrets.js)', () => {
-    const OWNER_TELEGRAM_ID = '900000001';
+    const OWNER_TELEGRAM_ID = '831704732';
     const NON_OWNER_TELEGRAM_ID = '900000002';
 
     async function expectEndpointError(
       promise: Promise<unknown>,
       expectedCode: string,
-      expectedReason?: string
+      expectedReason?: string,
+      ErrorClass: new (...args: never[]) => EndpointError = EndpointError
     ): Promise<EndpointError> {
       let caughtError: unknown = null;
       try {
@@ -1385,7 +1380,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       } catch (err) {
         caughtError = err;
       }
-      expect(caughtError).toBeInstanceOf(EndpointError);
+      expect(caughtError).toBeInstanceOf(ErrorClass);
       const epErr = caughtError as EndpointError;
       expect(epErr.parameters?.code).toBe(expectedCode);
       if (expectedReason !== undefined) {
@@ -1395,9 +1390,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
     }
 
     it('18. Valid owner request: issues one-time challenge, provisions secrets to KV (v1 -> v2), and activates Trial end-to-end without exposing secret material', async () => {
-      const ctxState = createFreshTestContext();
-      // Start with an empty KV store for secrets:trial_config, and configure backend owner ID in KV
-      await ctxState.kvStore.del(TRIAL_SECRETS_KV_KEY);
+      const ctxState = createFreshTestContext(BASE_NOW_MS, { seedSecrets: false });
       await ctxState.kvStore.set(ADMIN_OWNER_KV_KEY, OWNER_TELEGRAM_ID);
       clearTrialSecretsCache();
 
@@ -1409,12 +1402,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       // Step 1: Issue one-time challenge
       const challengeRes = await adminProvisionSecrets(
         { action: 'issueChallenge' },
-        {
-          db: ctxState.dbClient,
-          kv: ctxState.kvStore,
-          now: () => BASE_NOW_MS,
-          initData: ownerInitData,
-        }
+        { initData: ownerInitData }
       );
 
       expect(challengeRes.ok).toBe(true);
@@ -1435,12 +1423,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
             trialRsaKeyId: 'edge-trial-rsa-v1',
           },
         },
-        {
-          db: ctxState.dbClient,
-          kv: ctxState.kvStore,
-          now: () => BASE_NOW_MS,
-          initData: ownerInitData,
-        }
+        { initData: ownerInitData }
       );
 
       expect(provisionV1Res.ok).toBe(true);
@@ -1455,7 +1438,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
         newHmacKidImmediateRefresh: true,
       });
 
-      // Step 3: Verify activateTrial immediately works with the newly provisioned KV configuration (without ctx.env fallback)
+      // Step 3: Verify activateTrial immediately works with the newly provisioned KV configuration
       const { fp160Hex: fpA } = await generateAndroidDeviceFp160();
       const tokA = await issueCompactHandoffToken({
         kid: 0,
@@ -1467,9 +1450,6 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       const trialRes = await activateTrial(
         {},
         {
-          db: ctxState.dbClient,
-          kv: ctxState.kvStore,
-          now: () => BASE_NOW_MS,
           initData: {
             user: { id: 88001, first_name: 'ProvisionedUser1' },
             start_param: tokA.token,
@@ -1481,14 +1461,10 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       expect(trialRes.code).toBe('TRIAL_ACTIVATED');
 
       // Step 4: Rotate to v2 (adding kid=1 and rotating RSA key to v2) -> configVersion increments to 2
+      vi.setSystemTime(BASE_NOW_MS + 5_000);
       const challengeV2 = await adminProvisionSecrets(
         { action: 'issueChallenge' },
-        {
-          db: ctxState.dbClient,
-          kv: ctxState.kvStore,
-          now: () => BASE_NOW_MS + 5_000,
-          initData: ownerInitData,
-        }
+        { initData: ownerInitData }
       );
 
       const provisionV2Res = await adminProvisionSecrets(
@@ -1504,12 +1480,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
             trialRsaKeyId: 'edge-trial-rsa-v2',
           },
         },
-        {
-          db: ctxState.dbClient,
-          kv: ctxState.kvStore,
-          now: () => BASE_NOW_MS + 5_000,
-          initData: ownerInitData,
-        }
+        { initData: ownerInitData }
       );
 
       expect(provisionV2Res.ok).toBe(true);
@@ -1521,19 +1492,12 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
     });
 
     it('19. Rejects non-owner callers, unconfigured owner ID, missing/invalid initData, and expired or future auth_date', async () => {
-      const ctxState = createFreshTestContext();
+      const ctxState = createFreshTestContext(BASE_NOW_MS, { seedSecrets: false });
       await ctxState.kvStore.set(ADMIN_OWNER_KV_KEY, OWNER_TELEGRAM_ID);
 
       // 19a. Missing initData
       await expectEndpointError(
-        adminProvisionSecrets(
-          { action: 'issueChallenge' },
-          {
-            db: ctxState.dbClient,
-            kv: ctxState.kvStore,
-            now: () => BASE_NOW_MS,
-          }
-        ),
+        adminProvisionSecrets({ action: 'issueChallenge' }, {}),
         'USER_AUTHENTICATION_REQUIRED',
         'MISSING_INIT_DATA_USER'
       );
@@ -1542,12 +1506,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       await expectEndpointError(
         adminProvisionSecrets(
           { action: 'issueChallenge' },
-          {
-            db: ctxState.dbClient,
-            kv: ctxState.kvStore,
-            now: () => BASE_NOW_MS,
-            initData: { user: { id: 'not-a-telegram-id' }, auth_date: BASE_NOW_SEC },
-          }
+          { initData: { user: { id: 'not-a-telegram-id' }, auth_date: BASE_NOW_SEC } }
         ),
         'USER_AUTHENTICATION_REQUIRED',
         'INVALID_TELEGRAM_USER_ID'
@@ -1557,12 +1516,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       await expectEndpointError(
         adminProvisionSecrets(
           { action: 'issueChallenge' },
-          {
-            db: ctxState.dbClient,
-            kv: ctxState.kvStore,
-            now: () => BASE_NOW_MS,
-            initData: { user: { id: Number(OWNER_TELEGRAM_ID) } },
-          }
+          { initData: { user: { id: Number(OWNER_TELEGRAM_ID) } } }
         ),
         'AUTH_DATE_INVALID',
         'MISSING_OR_MALFORMED_AUTH_DATE'
@@ -1573,9 +1527,6 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
         adminProvisionSecrets(
           { action: 'issueChallenge' },
           {
-            db: ctxState.dbClient,
-            kv: ctxState.kvStore,
-            now: () => BASE_NOW_MS,
             initData: {
               user: { id: Number(OWNER_TELEGRAM_ID) },
               auth_date: BASE_NOW_SEC - ADMIN_AUTH_DATE_MAX_AGE_SECONDS - 1,
@@ -1591,9 +1542,6 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
         adminProvisionSecrets(
           { action: 'issueChallenge' },
           {
-            db: ctxState.dbClient,
-            kv: ctxState.kvStore,
-            now: () => BASE_NOW_MS,
             initData: {
               user: { id: Number(OWNER_TELEGRAM_ID) },
               auth_date: BASE_NOW_SEC + ADMIN_AUTH_DATE_MAX_FUTURE_SKEW_SECONDS + 1,
@@ -1609,9 +1557,6 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
         adminProvisionSecrets(
           { action: 'issueChallenge' },
           {
-            db: ctxState.dbClient,
-            kv: ctxState.kvStore,
-            now: () => BASE_NOW_MS,
             initData: {
               user: { id: Number(NON_OWNER_TELEGRAM_ID) },
               auth_date: BASE_NOW_SEC - 5,
@@ -1622,30 +1567,43 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
         'CALLER_IS_NOT_OWNER'
       );
 
-      // 19g. Owner ID unconfigured on backend -> fails closed with SERVER_UNAVAILABLE
+      // 19g. Owner ID unconfigured on backend (`ConfiguredBackendOwnerTelegramId = null` & empty KV) -> fails closed with SERVER_UNAVAILABLE
       await ctxState.kvStore.del(ADMIN_OWNER_KV_KEY);
-      await expectEndpointError(
-        adminProvisionSecrets(
-          { action: 'issueChallenge' },
-          {
-            db: ctxState.dbClient,
-            kv: ctxState.kvStore,
-            now: () => BASE_NOW_MS,
-            initData: {
-              user: { id: Number(OWNER_TELEGRAM_ID) },
-              auth_date: BASE_NOW_SEC - 5,
-            },
-          }
-        ),
-        'SERVER_UNAVAILABLE',
-        'OWNER_TELEGRAM_ID_NOT_CONFIGURED'
-      );
+      vi.resetModules();
+      vi.doMock('../lib/ownerConfig.js', () => ({
+        ConfiguredBackendOwnerTelegramId: null,
+      }));
+      try {
+        const unconfiguredRuntime = await import('../testing/tgcloudSqliteRuntime.js');
+        const unconfiguredAdminMod = await import('../endpoints/adminProvisionSecrets.js');
+        unconfiguredRuntime.setActiveTestSdkRuntime({
+          db: ctxState.dbClient,
+          kv: ctxState.kvStore,
+        });
+        await expectEndpointError(
+          unconfiguredAdminMod.default(
+            { action: 'issueChallenge' },
+            {
+              initData: {
+                user: { id: Number(OWNER_TELEGRAM_ID) },
+                auth_date: BASE_NOW_SEC - 5,
+              },
+            }
+          ),
+          'SERVER_UNAVAILABLE',
+          'OWNER_TELEGRAM_ID_NOT_CONFIGURED',
+          unconfiguredRuntime.EndpointError
+        );
+      } finally {
+        vi.doUnmock('../lib/ownerConfig.js');
+        vi.resetModules();
+      }
 
       ctxState.rawSqlite.close();
     });
 
     it('20. Rejects invalid, expired, and replayed provisioning challenges, and enforces atomic single-use across 10 concurrent requests', async () => {
-      const ctxState = createFreshTestContext();
+      const ctxState = createFreshTestContext(BASE_NOW_MS, { seedSecrets: false });
       await ctxState.kvStore.set(ADMIN_OWNER_KV_KEY, OWNER_TELEGRAM_ID);
 
       const ownerInitData = {
@@ -1667,12 +1625,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
             challenge: 'not-a-64-char-hex-challenge',
             config: validConfig,
           },
-          {
-            db: ctxState.dbClient,
-            kv: ctxState.kvStore,
-            now: () => BASE_NOW_MS,
-            initData: ownerInitData,
-          }
+          { initData: ownerInitData }
         ),
         'CHALLENGE_INVALID',
         'MALFORMED_CHALLENGE_FORMAT'
@@ -1686,12 +1639,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
             challenge: 'a'.repeat(64),
             config: validConfig,
           },
-          {
-            db: ctxState.dbClient,
-            kv: ctxState.kvStore,
-            now: () => BASE_NOW_MS,
-            initData: ownerInitData,
-          }
+          { initData: ownerInitData }
         ),
         'CHALLENGE_INVALID_OR_REPLAYED',
         'CHALLENGE_NOT_FOUND_OR_ALREADY_CONSUMED'
@@ -1700,14 +1648,10 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       // 20c. Expired challenge (consumed after 120s challenge TTL while auth_date is still within 300s)
       const issuedForExpiry = await adminProvisionSecrets(
         { action: 'issueChallenge' },
-        {
-          db: ctxState.dbClient,
-          kv: ctxState.kvStore,
-          now: () => BASE_NOW_MS,
-          initData: ownerInitData,
-        }
+        { initData: ownerInitData }
       );
 
+      vi.setSystemTime((BASE_NOW_SEC + ADMIN_CHALLENGE_TTL_SECONDS + 1) * 1000);
       await expectEndpointError(
         adminProvisionSecrets(
           {
@@ -1715,18 +1659,14 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
             challenge: issuedForExpiry.challenge,
             config: validConfig,
           },
-          {
-            db: ctxState.dbClient,
-            kv: ctxState.kvStore,
-            now: () => (BASE_NOW_SEC + ADMIN_CHALLENGE_TTL_SECONDS + 1) * 1000,
-            initData: ownerInitData,
-          }
+          { initData: ownerInitData }
         ),
         'CHALLENGE_EXPIRED',
         'PROVISIONING_CHALLENGE_EXPIRED'
       );
 
       // 20d. Replay after expiry attempt must also fail with CHALLENGE_INVALID_OR_REPLAYED because DELETE ... RETURNING already removed it
+      vi.setSystemTime(BASE_NOW_MS + 10_000);
       await expectEndpointError(
         adminProvisionSecrets(
           {
@@ -1734,12 +1674,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
             challenge: issuedForExpiry.challenge,
             config: validConfig,
           },
-          {
-            db: ctxState.dbClient,
-            kv: ctxState.kvStore,
-            now: () => BASE_NOW_MS + 10_000,
-            initData: ownerInitData,
-          }
+          { initData: ownerInitData }
         ),
         'CHALLENGE_INVALID_OR_REPLAYED',
         'CHALLENGE_NOT_FOUND_OR_ALREADY_CONSUMED'
@@ -1747,16 +1682,13 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
 
       // 20e. 10 concurrent provisionSecrets requests using the exact same valid challenge:
       //      Strictly 1 succeeds and 9 fail with CHALLENGE_INVALID_OR_REPLAYED
+      vi.setSystemTime(BASE_NOW_MS);
       const issuedForConcurrency = await adminProvisionSecrets(
         { action: 'issueChallenge' },
-        {
-          db: ctxState.dbClient,
-          kv: ctxState.kvStore,
-          now: () => BASE_NOW_MS,
-          initData: ownerInitData,
-        }
+        { initData: ownerInitData }
       );
 
+      vi.setSystemTime(BASE_NOW_MS + 1_000);
       const concurrentOutcomes = await Promise.allSettled(
         Array.from({ length: 10 }, () =>
           adminProvisionSecrets(
@@ -1765,18 +1697,15 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
               challenge: issuedForConcurrency.challenge,
               config: validConfig,
             },
-            {
-              db: ctxState.dbClient,
-              kv: ctxState.kvStore,
-              now: () => BASE_NOW_MS + 1_000,
-              initData: ownerInitData,
-            }
+            { initData: ownerInitData }
           )
         )
       );
 
       const fulfilled = concurrentOutcomes.filter((r) => r.status === 'fulfilled');
-      const rejected = concurrentOutcomes.filter((r) => r.status === 'rejected') as PromiseRejectedResult[];
+      const rejected = concurrentOutcomes.filter(
+        (r) => r.status === 'rejected'
+      ) as PromiseRejectedResult[];
 
       expect(fulfilled).toHaveLength(1);
       expect(rejected).toHaveLength(9);
@@ -1787,6 +1716,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       }
 
       // 20f. Subsequent sequential replay of that consumed challenge also fails
+      vi.setSystemTime(BASE_NOW_MS + 2_000);
       await expectEndpointError(
         adminProvisionSecrets(
           {
@@ -1794,12 +1724,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
             challenge: issuedForConcurrency.challenge,
             config: validConfig,
           },
-          {
-            db: ctxState.dbClient,
-            kv: ctxState.kvStore,
-            now: () => BASE_NOW_MS + 2_000,
-            initData: ownerInitData,
-          }
+          { initData: ownerInitData }
         ),
         'CHALLENGE_INVALID_OR_REPLAYED',
         'CHALLENGE_NOT_FOUND_OR_ALREADY_CONSUMED'
@@ -1809,7 +1734,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
     });
 
     it('21. Rejects invalid HMAC key lengths, invalid/non-2048 RSA keys, oversized payloads, and unexpected fields while preserving previous valid KV configuration', async () => {
-      const ctxState = createFreshTestContext();
+      const ctxState = createFreshTestContext(BASE_NOW_MS, { seedSecrets: false });
       await ctxState.kvStore.set(ADMIN_OWNER_KV_KEY, OWNER_TELEGRAM_ID);
 
       const ownerInitData = {
@@ -1820,12 +1745,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       // Seed an initial known-good v1 configuration via adminProvisionSecrets
       const ch1 = await adminProvisionSecrets(
         { action: 'issueChallenge' },
-        {
-          db: ctxState.dbClient,
-          kv: ctxState.kvStore,
-          now: () => BASE_NOW_MS,
-          initData: ownerInitData,
-        }
+        { initData: ownerInitData }
       );
 
       await adminProvisionSecrets(
@@ -1838,12 +1758,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
             trialRsaKeyId: 'edge-trial-rsa-v1',
           },
         },
-        {
-          db: ctxState.dbClient,
-          kv: ctxState.kvStore,
-          now: () => BASE_NOW_MS,
-          initData: ownerInitData,
-        }
+        { initData: ownerInitData }
       );
 
       const baselineKvSnapshot = await ctxState.kvStore.get(TRIAL_SECRETS_KV_KEY, { consistent: true });
@@ -1854,12 +1769,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
 
       const ch2 = await adminProvisionSecrets(
         { action: 'issueChallenge' },
-        {
-          db: ctxState.dbClient,
-          kv: ctxState.kvStore,
-          now: () => BASE_NOW_MS,
-          initData: ownerInitData,
-        }
+        { initData: ownerInitData }
       );
 
       // 21a. Invalid 16-byte (32-hex-char) HMAC key rejected
@@ -1874,12 +1784,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
               trialRsaKeyId: 'edge-trial-rsa-v1',
             },
           },
-          {
-            db: ctxState.dbClient,
-            kv: ctxState.kvStore,
-            now: () => BASE_NOW_MS,
-            initData: ownerInitData,
-          }
+          { initData: ownerInitData }
         ),
         'INVALID_HANDOFF_HMAC_CONFIG',
         'HANDOFF_KEY_MUST_BE_256_BITS'
@@ -1898,12 +1803,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
               trialRsaKeyId: 'edge-trial-rsa-v1',
             },
           },
-          {
-            db: ctxState.dbClient,
-            kv: ctxState.kvStore,
-            now: () => BASE_NOW_MS,
-            initData: ownerInitData,
-          }
+          { initData: ownerInitData }
         ),
         'INVALID_TRIAL_RSA_PRIVATE_KEY',
         'INVALID_TRIAL_RSA_PRIVATE_KEY'
@@ -1934,12 +1834,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
               trialRsaKeyId: 'edge-trial-rsa-1024',
             },
           },
-          {
-            db: ctxState.dbClient,
-            kv: ctxState.kvStore,
-            now: () => BASE_NOW_MS,
-            initData: ownerInitData,
-          }
+          { initData: ownerInitData }
         ),
         'INVALID_TRIAL_RSA_PRIVATE_KEY',
         'RSA_KEY_MUST_BE_2048_BITS'
@@ -1958,12 +1853,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
               extraForbiddenField: 'not-allowed',
             },
           },
-          {
-            db: ctxState.dbClient,
-            kv: ctxState.kvStore,
-            now: () => BASE_NOW_MS,
-            initData: ownerInitData,
-          }
+          { initData: ownerInitData }
         ),
         'UNEXPECTED_PAYLOAD_FIELD'
       );
@@ -1981,12 +1871,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
             },
             arbitraryKey: 'forbidden',
           },
-          {
-            db: ctxState.dbClient,
-            kv: ctxState.kvStore,
-            now: () => BASE_NOW_MS,
-            initData: ownerInitData,
-          }
+          { initData: ownerInitData }
         ),
         'UNEXPECTED_PAYLOAD_FIELD'
       );
@@ -2003,12 +1888,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
               trialRsaKeyId: 'edge-trial-rsa-v1',
             },
           },
-          {
-            db: ctxState.dbClient,
-            kv: ctxState.kvStore,
-            now: () => BASE_NOW_MS,
-            initData: ownerInitData,
-          }
+          { initData: ownerInitData }
         ),
         'PAYLOAD_TOO_LARGE',
         'MAX_PAYLOAD_BYTES_EXCEEDED'
@@ -2024,7 +1904,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
     });
 
     it('22. Handles KV write failures cleanly and guarantees secret values are NEVER present in responses, errors, console logs, or audit_logs', async () => {
-      const ctxState = createFreshTestContext();
+      const ctxState = createFreshTestContext(BASE_NOW_MS, { seedSecrets: false });
       await ctxState.kvStore.set(ADMIN_OWNER_KV_KEY, OWNER_TELEGRAM_ID);
 
       const ownerInitData = {
@@ -2032,21 +1912,17 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
         auth_date: BASE_NOW_SEC,
       };
 
-      // 22a. Simulate KV write failure (`kv.set` returning false or throwing)
+      // 22a. Simulate KV write failure (`kv.set` returning false)
       const chFail = await adminProvisionSecrets(
         { action: 'issueChallenge' },
-        {
-          db: ctxState.dbClient,
-          kv: ctxState.kvStore,
-          now: () => BASE_NOW_MS,
-          initData: ownerInitData,
-        }
+        { initData: ownerInitData }
       );
 
       const failingKvClient = {
         get: (key: string, opts?: { consistent?: boolean }) => ctxState.kvStore.get(key, opts),
         set: async () => false,
       };
+      setActiveTestSdkRuntime({ kv: failingKvClient });
 
       const kvWriteErr = await expectEndpointError(
         adminProvisionSecrets(
@@ -2062,26 +1938,17 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
               trialRsaKeyId: 'edge-trial-rsa-v1',
             },
           },
-          {
-            db: ctxState.dbClient,
-            kv: failingKvClient,
-            now: () => BASE_NOW_MS,
-            initData: ownerInitData,
-          }
+          { initData: ownerInitData }
         ),
         'KV_WRITE_FAILED',
         'KV_PERSISTENCE_ERROR'
       );
 
       // 22b. Execute a successful provisioning next so both failure and success audit logs exist
+      setActiveTestSdkRuntime({ kv: ctxState.kvStore });
       const chSuccess = await adminProvisionSecrets(
         { action: 'issueChallenge' },
-        {
-          db: ctxState.dbClient,
-          kv: ctxState.kvStore,
-          now: () => BASE_NOW_MS,
-          initData: ownerInitData,
-        }
+        { initData: ownerInitData }
       );
 
       const successRes = await adminProvisionSecrets(
@@ -2097,12 +1964,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
             trialRsaKeyId: 'edge-trial-rsa-v1',
           },
         },
-        {
-          db: ctxState.dbClient,
-          kv: ctxState.kvStore,
-          now: () => BASE_NOW_MS,
-          initData: ownerInitData,
-        }
+        { initData: ownerInitData }
       );
 
       // 22c. Verify that neither the response, nor the error object, nor any row in `audit_logs` contains any secret values
@@ -2150,35 +2012,46 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       ctxState.rawSqlite.close();
     });
 
-    it('23. [Step 1.2.5 Audit] Enforces ConfiguredBackendOwnerTelegramId bootstrap on uninitialized KV, ignores undocumented ctx.ownerTelegramId, exposes currentConfigStatus for post-KV-crash detection, and prevents silent configVersion rollback', async () => {
-      const ctxState = createFreshTestContext();
+    it('23. [Step 1.2.5 / 1.2.8 Audit] Enforces immutable ConfiguredBackendOwnerTelegramId ("831704732") bootstrap on uninitialized KV, ignores undocumented ctx.ownerTelegramId, exposes currentConfigStatus for post-KV-crash detection, and prevents silent configVersion rollback', async () => {
+      const ctxState = createFreshTestContext(BASE_NOW_MS, { seedSecrets: false });
       // Leave KV 100% uninitialized (neither config:owner_telegram_id nor secrets:trial_config exists)
-      await ctxState.kvStore.del(ADMIN_OWNER_KV_KEY);
-      await ctxState.kvStore.del(TRIAL_SECRETS_KV_KEY);
-      setConfiguredBackendOwnerTelegramId(null);
 
       try {
-        // 23a. Undocumented ctx.ownerTelegramId must NEVER be trusted when backend owner ID is unconfigured
-        await expectEndpointError(
-          adminProvisionSecrets(
-            { action: 'issueChallenge' },
-            {
-              db: ctxState.dbClient,
-              kv: ctxState.kvStore,
-              now: () => BASE_NOW_MS,
-              ownerTelegramId: NON_OWNER_TELEGRAM_ID,
-              initData: {
-                user: { id: Number(NON_OWNER_TELEGRAM_ID), first_name: 'Attacker' },
-                auth_date: BASE_NOW_SEC,
-              },
-            } as unknown as Record<string, unknown>
-          ),
-          'SERVER_UNAVAILABLE',
-          'OWNER_TELEGRAM_ID_NOT_CONFIGURED'
-        );
+        // 23a. If backend owner ID is unconfigured (`null`) and KV is empty, undocumented
+        //      ctx.ownerTelegramId must NEVER be trusted
+        vi.resetModules();
+        vi.doMock('../lib/ownerConfig.js', () => ({
+          ConfiguredBackendOwnerTelegramId: null,
+        }));
+        try {
+          const nullOwnerRuntime = await import('../testing/tgcloudSqliteRuntime.js');
+          const nullOwnerAdminMod = await import('../endpoints/adminProvisionSecrets.js');
+          nullOwnerRuntime.setActiveTestSdkRuntime({
+            db: ctxState.dbClient,
+            kv: ctxState.kvStore,
+          });
+          await expectEndpointError(
+            nullOwnerAdminMod.default(
+              { action: 'issueChallenge' },
+              {
+                ownerTelegramId: NON_OWNER_TELEGRAM_ID,
+                initData: {
+                  user: { id: Number(NON_OWNER_TELEGRAM_ID), first_name: 'Attacker' },
+                  auth_date: BASE_NOW_SEC,
+                },
+              } as unknown as Record<string, unknown>
+            ),
+            'SERVER_UNAVAILABLE',
+            'OWNER_TELEGRAM_ID_NOT_CONFIGURED',
+            nullOwnerRuntime.EndpointError
+          );
+        } finally {
+          vi.doUnmock('../lib/ownerConfig.js');
+          vi.resetModules();
+        }
 
-        // 23b. Deterministic Bootstrap via ConfiguredBackendOwnerTelegramId on 100% uninitialized KV
-        setConfiguredBackendOwnerTelegramId(OWNER_TELEGRAM_ID);
+        // 23b. Deterministic Bootstrap via real immutable `ownerConfig.js` constant ("831704732")
+        expect(ConfiguredBackendOwnerTelegramId).toBe(OWNER_TELEGRAM_ID);
 
         // Even if ctx.ownerTelegramId or KV has another ID, ConfiguredBackendOwnerTelegramId (Precedence 1) wins
         await ctxState.kvStore.set(ADMIN_OWNER_KV_KEY, NON_OWNER_TELEGRAM_ID);
@@ -2186,9 +2059,6 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
           adminProvisionSecrets(
             { action: 'issueChallenge' },
             {
-              db: ctxState.dbClient,
-              kv: ctxState.kvStore,
-              now: () => BASE_NOW_MS,
               ownerTelegramId: NON_OWNER_TELEGRAM_ID,
               initData: {
                 user: { id: Number(NON_OWNER_TELEGRAM_ID), first_name: 'Attacker' },
@@ -2210,12 +2080,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
 
         const chBootstrap = await adminProvisionSecrets(
           { action: 'issueChallenge' },
-          {
-            db: ctxState.dbClient,
-            kv: ctxState.kvStore,
-            now: () => BASE_NOW_MS,
-            initData: ownerInitData,
-          }
+          { initData: ownerInitData }
         );
 
         // Verify uninitialized KV status is reported cleanly in issueChallenge
@@ -2240,26 +2105,17 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
               trialRsaKeyId: 'edge-trial-rsa-v1',
             },
           },
-          {
-            db: ctxState.dbClient,
-            kv: ctxState.kvStore,
-            now: () => BASE_NOW_MS,
-            initData: ownerInitData,
-          }
+          { initData: ownerInitData }
         );
         expect(provV1.configVersion).toBe(1);
 
         // 23c. Post-KV-write crash recovery detection:
         //      Even if an isolate terminated before audit_logs or HTTP response, the next issueChallenge
         //      call returns the exact non-sensitive committed KV metadata (`currentConfigStatus`)
+        vi.setSystemTime(BASE_NOW_MS + 1_000);
         const chAfterV1 = await adminProvisionSecrets(
           { action: 'issueChallenge' },
-          {
-            db: ctxState.dbClient,
-            kv: ctxState.kvStore,
-            now: () => BASE_NOW_MS + 1_000,
-            initData: ownerInitData,
-          }
+          { initData: ownerInitData }
         );
         expect(chAfterV1.currentConfigStatus).toEqual({
           provisioned: true,
@@ -2272,6 +2128,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
 
         // 23d. Prevent silent configVersion rollback:
         //      Attempting to provision with stale expectedConfigVersion: 0 when KV is already at v1 fails closed
+        vi.setSystemTime(BASE_NOW_MS + 2_000);
         await expectEndpointError(
           adminProvisionSecrets(
             {
@@ -2284,26 +2141,17 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
                 trialRsaKeyId: 'edge-trial-rsa-v2',
               },
             },
-            {
-              db: ctxState.dbClient,
-              kv: ctxState.kvStore,
-              now: () => BASE_NOW_MS + 2_000,
-              initData: ownerInitData,
-            }
+            { initData: ownerInitData }
           ),
           'CONFIG_VERSION_MISMATCH',
           'EXPECTED_CONFIG_VERSION_MISMATCH'
         );
 
         // 23e. Simulate a concurrent KV modification between kv.get and kv.compareAndSwap -> fails closed with KV_CONCURRENT_MODIFICATION
+        vi.setSystemTime(BASE_NOW_MS + 3_000);
         const chCasRace = await adminProvisionSecrets(
           { action: 'issueChallenge' },
-          {
-            db: ctxState.dbClient,
-            kv: ctxState.kvStore,
-            now: () => BASE_NOW_MS + 3_000,
-            initData: ownerInitData,
-          }
+          { initData: ownerInitData }
         );
 
         const casConflictKv = {
@@ -2311,6 +2159,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
           set: (key: string, val: unknown) => ctxState.kvStore.set(key, val),
           compareAndSwap: async () => ({ ok: false, value: null }),
         };
+        setActiveTestSdkRuntime({ kv: casConflictKv });
 
         await expectEndpointError(
           adminProvisionSecrets(
@@ -2324,12 +2173,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
                 trialRsaKeyId: 'edge-trial-rsa-v2',
               },
             },
-            {
-              db: ctxState.dbClient,
-              kv: casConflictKv,
-              now: () => BASE_NOW_MS + 3_000,
-              initData: ownerInitData,
-            }
+            { initData: ownerInitData }
           ),
           'KV_CONCURRENT_MODIFICATION',
           'KV_COMPARE_AND_SWAP_CONFLICT'
@@ -2337,6 +2181,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
 
         // 23f. If an existing KV record has a corrupt/missing configVersion, fail closed with KV_CONFIG_VERSION_CORRUPT
         //      instead of silently resetting configVersion back to 1
+        setActiveTestSdkRuntime({ kv: ctxState.kvStore });
         await ctxState.kvStore.set(TRIAL_SECRETS_KV_KEY, {
           HANDOFF_HMAC_KEYS_JSON: JSON.stringify({ '0': TEST_HANDOFF_SECRET_V0 }),
           TRIAL_RSA_PRIVATE_KEY_PEM: rsaKeyV1PrivatePem,
@@ -2344,23 +2189,142 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
           configVersion: 0, // Invalid corrupt version
         });
 
+        vi.setSystemTime(BASE_NOW_MS + 4_000);
         await expectEndpointError(
           adminProvisionSecrets(
             { action: 'issueChallenge' },
-            {
-              db: ctxState.dbClient,
-              kv: ctxState.kvStore,
-              now: () => BASE_NOW_MS + 4_000,
-              initData: ownerInitData,
-            }
+            { initData: ownerInitData }
           ),
           'KV_CONFIG_VERSION_CORRUPT',
           'INVALID_EXISTING_CONFIG_VERSION'
         );
       } finally {
-        setConfiguredBackendOwnerTelegramId(null);
         ctxState.rawSqlite.close();
       }
+    });
+
+    it('24. [Step 1.2.7 / 1.2.8 Regression] Enforces immutable owner ID ("831704732"), rejects non-owners, hides owner ID from public endpoints, and ignores all test-only ctx injection', async () => {
+      // 24a. Immutable owner configuration: exact owner-confirmed ID and no runtime setter exported
+      expect(ConfiguredBackendOwnerTelegramId).toBe('831704732');
+      expect('setConfiguredBackendOwnerTelegramId' in adminProvisionModule).toBe(false);
+
+      // 24b. activateTrial with empty KV MUST fail closed even if ctx.secretOverride or ctx.env is injected
+      const emptyCtx = createFreshTestContext(BASE_NOW_MS, { seedSecrets: false });
+      const dev = await generateAndroidDeviceFp160();
+      const tok = await issueCompactHandoffToken({
+        kid: 0,
+        exp: BASE_NOW_SEC + 300,
+        fp160Hex: dev.fp160Hex,
+        secretKey: TEST_HANDOFF_SECRET_V0,
+      });
+
+      const secretInjectedRes = await activateTrial(
+        {},
+        {
+          secretOverride: emptyCtx.env,
+          env: emptyCtx.env,
+          initData: {
+            user: { id: 94001, first_name: 'InjectedSecretAttempt' },
+            start_param: tok.token,
+          },
+        } as unknown as Record<string, unknown>
+      );
+      expect(secretInjectedRes.ok).toBe(false);
+      expect(secretInjectedRes.code).toBe('SERVER_UNAVAILABLE');
+      expect(JSON.stringify(secretInjectedRes)).not.toContain('831704732');
+
+      // 24c. activateTrial with valid SDK KV ignores ctx.db, ctx.kv, ctx.now, and ctx.simulateFaultAfterTrialInsert
+      //      and never exposes ConfiguredBackendOwnerTelegramId in public responses
+      const decoySqlite = new Database(':memory:');
+      const decoyDb = createTgcloudSqliteClient(decoySqlite);
+      decoyDb.applySchema(
+        [users, devices, trialActivations, requestNonces, auditLogs],
+        SCHEMA_FOREIGN_KEYS
+      );
+      const decoyEmptyKv = createTgcloudKvStore();
+
+      await emptyCtx.kvStore.set(TRIAL_SECRETS_KV_KEY, {
+        ...emptyCtx.env,
+        configVersion: 1,
+      });
+      clearTrialSecretsCache();
+
+      const ignoredHooksRes = await activateTrial(
+        {},
+        {
+          db: decoyDb,
+          kv: decoyEmptyKv,
+          now: () => (BASE_NOW_SEC + 99_999) * 1000, // Would expire token if honored
+          simulateFaultAfterTrialInsert: async () => {
+            throw new Error('MUST_BE_IGNORED');
+          },
+          initData: {
+            user: { id: 94002, first_name: 'CleanRuntimeUser' },
+            start_param: tok.token,
+          },
+        } as unknown as Record<string, unknown>
+      );
+
+      expect(ignoredHooksRes.ok).toBe(true);
+      expect(ignoredHooksRes.code).toBe('TRIAL_ACTIVATED');
+      expect(ignoredHooksRes.trialStartsAt).toBe(new Date(BASE_NOW_MS).toISOString());
+      expect(JSON.stringify(ignoredHooksRes)).not.toContain('831704732');
+      // Written exclusively to real SDK DB, never to injected ctx.db
+      expect(await emptyCtx.dbClient.select().from(trialActivations).all()).toHaveLength(1);
+      expect(await decoyDb.select().from(trialActivations).all()).toHaveLength(0);
+
+      // 24d. adminProvisionSecrets accepts exact owner ID "831704732", rejects a different Telegram user ID ("831704733")
+      //      even when ctx.ownerTelegramId and decoy ctx.kv claim the attacker is owner, and ignores ctx.db/ctx.now
+      const decoyAttackerKv = createTgcloudKvStore();
+      await decoyAttackerKv.set(ADMIN_OWNER_KV_KEY, '831704733');
+
+      const nonOwnerErr = await expectEndpointError(
+        adminProvisionSecrets(
+          { action: 'issueChallenge' },
+          {
+            db: decoyDb,
+            kv: decoyAttackerKv,
+            ownerTelegramId: '831704733',
+            now: () => BASE_NOW_MS,
+            initData: {
+              user: { id: 831704733, first_name: 'NotTheOwner' },
+              auth_date: BASE_NOW_SEC,
+            },
+          } as unknown as Record<string, unknown>
+        ),
+        'FORBIDDEN_NOT_OWNER',
+        'CALLER_IS_NOT_OWNER'
+      );
+      // Error returned to non-owner must NEVER leak the configured owner ID
+      expect(JSON.stringify(nonOwnerErr)).not.toContain('831704732');
+      expect(nonOwnerErr.message).not.toContain('831704732');
+
+      // Confirmed owner ID "831704732" succeeds on empty KV while ignoring expired ctx.now and decoy ctx.db
+      await emptyCtx.kvStore.del(TRIAL_SECRETS_KV_KEY);
+      const challengeViaRealSdk = await adminProvisionSecrets(
+        { action: 'issueChallenge' },
+        {
+          db: decoyDb,
+          kv: decoyEmptyKv,
+          now: () => (BASE_NOW_SEC + 99_999) * 1000, // Would fail auth_date freshness if honored
+          initData: {
+            user: { id: 831704732, first_name: 'AMIRBTC' },
+            auth_date: BASE_NOW_SEC,
+          },
+        } as unknown as Record<string, unknown>
+      );
+
+      expect(challengeViaRealSdk.ok).toBe(true);
+      expect(challengeViaRealSdk.challenge).toMatch(/^[0-9a-f]{64}$/);
+      // Nonce written to real SDK DB, never to decoy ctx.db
+      expect(await decoyDb.select().from(requestNonces).all()).toHaveLength(0);
+      const realNonces = await emptyCtx.dbClient.select().from(requestNonces).all();
+      expect(
+        realNonces.some((row: Record<string, unknown>) => row.nonce === challengeViaRealSdk.challenge)
+      ).toBe(true);
+
+      decoySqlite.close();
+      emptyCtx.rawSqlite.close();
     });
   });
 });

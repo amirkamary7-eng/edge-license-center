@@ -1,8 +1,10 @@
 import { verifyDevicePublicKeyAuth } from './auth';
 import { resolveGatewayConfig } from './config';
 import { evaluateCors } from './cors';
+import { issueCompactHandoffToken, resolveHandoffSigningConfig } from './handoffCrypto';
 import { emitSafeLog } from './logger';
 import { checkIsolateRateLimit, extractClientKey } from './rateLimit';
+import { checkAndRecordIsolateNonce } from './replayGuard';
 import { buildErrorResponse, buildJsonResponse, generateRequestId } from './response';
 import { createTelegramBridge } from './telegramBridge';
 import type {
@@ -10,6 +12,7 @@ import type {
   GatewayDependencies,
   GatewayErrorCode,
   HealthResponseBody,
+  TrialHandoffResponseBody,
   VersionResponseBody,
   WorkerEnv,
 } from './types';
@@ -20,6 +23,7 @@ import {
   readBoundedBodyText,
   validateGatewayClientRequestBody,
   validateTimestampHeader,
+  validateTrialHandoffRequestBody,
 } from './validation';
 
 function isLocalhostHost(hostname: string): boolean {
@@ -247,6 +251,21 @@ export async function handleGatewayRequest(
         bodyDeviceId: clientBody.deviceId,
       });
 
+      const replayCheck = checkAndRecordIsolateNonce({
+        pathname,
+        deviceFp160: auth.deviceFp160,
+        nonce: auth.nonce,
+        nowMs: startMs,
+        ttlSeconds: config.maxTimestampSkewSeconds * 2 + 60,
+      });
+      if (!replayCheck.accepted) {
+        throw new GatewayHttpError(
+          409,
+          'REPLAY_DETECTED',
+          'Duplicate or replayed request nonce detected.'
+        );
+      }
+
       const bridge = deps.backendBridge ?? createTelegramBridge(config);
       const bridgeResult = await bridge.forward({
         requestId,
@@ -286,6 +305,115 @@ export async function handleGatewayRequest(
             data: bridgeResult.data ?? {},
           },
           bridgeResult.statusCode,
+          requestId,
+          mergeHeaders(corsHeaders, rateLimitHeaders)
+        )
+      );
+    }
+
+    // Route 4: POST /api/v1/trial/handoff — stateless ECDSA P-256 PoP -> 48-byte HMAC-SHA256-128 Handoff Token
+    // The Worker NEVER trusts client-supplied Telegram user IDs, NEVER fabricates Telegram initData,
+    // and NEVER acts as a user/device/trial/license authority (sole authority: Telegram Serverless SQLite).
+    if (pathname === '/api/v1/trial/handoff') {
+      if (request.method !== 'POST') {
+        throw new GatewayHttpError(
+          405,
+          'METHOD_NOT_ALLOWED',
+          'Only POST is allowed on /api/v1/trial/handoff.',
+          undefined,
+          { Allow: 'POST' }
+        );
+      }
+
+      assertJsonContentType(request);
+      const rawBody = await readBoundedBodyText(request, config.maxPayloadBytes);
+      const parsedObj = parseStrictJsonObject(rawBody);
+      const handoffBody = validateTrialHandoffRequestBody(parsedObj);
+
+      const timestamp = validateTimestampHeader(
+        request.headers.get('X-Request-Timestamp'),
+        nowFn(),
+        config.maxTimestampSkewSeconds
+      );
+
+      const auth = await verifyDevicePublicKeyAuth({
+        request,
+        pathname,
+        timestamp,
+        rawBody,
+        bodyDeviceId: handoffBody.deviceId,
+      });
+
+      const deviceBurstCheck = checkIsolateRateLimit({
+        key: `handoff:fp160:${auth.deviceFp160}`,
+        maxRequests: config.handoffDeviceRateLimitMax,
+        windowSeconds: config.rateLimitWindowSeconds,
+        nowMs: startMs,
+      });
+      if (!deviceBurstCheck.allowed) {
+        return finalize(
+          buildErrorResponse({
+            status: 429,
+            code: 'RATE_LIMIT_EXCEEDED',
+            message: 'Device handoff rate limit exceeded. Retry after the indicated delay.',
+            requestId,
+            nowMs: nowFn(),
+            details: { retryAfterSeconds: deviceBurstCheck.retryAfterSeconds },
+            extraHeaders: mergeHeaders(corsHeaders, rateLimitHeaders, {
+              'Retry-After': String(deviceBurstCheck.retryAfterSeconds),
+            }),
+          }),
+          'RATE_LIMIT_EXCEEDED'
+        );
+      }
+
+      // Validate HMAC signing key configuration (fail-closed 503 if absent/invalid/non-256-bit)
+      const signingConfig = resolveHandoffSigningConfig(env);
+
+      // Isolate-scoped replay & duplicate-request protection strictly AFTER valid ECDSA P-256 PoP
+      const replayCheck = checkAndRecordIsolateNonce({
+        pathname,
+        deviceFp160: auth.deviceFp160,
+        nonce: auth.nonce,
+        nowMs: startMs,
+        ttlSeconds: config.maxTimestampSkewSeconds * 2 + 60,
+      });
+      if (!replayCheck.accepted) {
+        throw new GatewayHttpError(
+          409,
+          'REPLAY_DETECTED',
+          'Duplicate or replayed handoff request nonce detected.'
+        );
+      }
+
+      const nowSec = Math.floor(nowFn() / 1000);
+      const expSec = nowSec + signingConfig.ttlSeconds;
+      const issued = await issueCompactHandoffToken({
+        kid: signingConfig.activeKid,
+        exp: expSec,
+        fp160Hex: auth.deviceFp160,
+        secretKey: signingConfig.activeSecretBytes,
+      });
+
+      const responseBody: TrialHandoffResponseBody = {
+        ok: true,
+        requestId,
+        timestamp: new Date(nowFn()).toISOString(),
+        handoff: {
+          token: issued.token,
+          version: issued.version,
+          kid: issued.kid,
+          exp: issued.exp,
+          expiresAt: new Date(issued.exp * 1000).toISOString(),
+          ttlSeconds: signingConfig.ttlSeconds,
+          fp160: issued.fp160Hex,
+        },
+      };
+
+      return finalize(
+        buildJsonResponse(
+          responseBody,
+          200,
           requestId,
           mergeHeaders(corsHeaders, rateLimitHeaders)
         )

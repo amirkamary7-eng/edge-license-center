@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { buildCanonicalSigningPayload, sha256Hex } from '../src/auth';
 import { handleGatewayRequest } from '../src/index';
 import { resetIsolateRateLimiter } from '../src/rateLimit';
+import { resetIsolateReplayGuard } from '../src/replayGuard';
 import type { SafeLogEntry, TelegramBackendBridge, WorkerEnv } from '../src/types';
 
 const BASE_NOW_MS = 1_765_320_000_000; // Fixed deterministic timestamp for tests
@@ -106,6 +107,7 @@ async function createSignedGatewayRequest(params: {
 
 beforeEach(() => {
   resetIsolateRateLimiter();
+  resetIsolateReplayGuard();
 });
 
 describe('Phase 1.7.0 Cloudflare Gateway — Core Endpoints', () => {

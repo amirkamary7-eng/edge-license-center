@@ -66,6 +66,19 @@ export function normalizeBotCommand(rawToken: string): string {
   return token.toLowerCase();
 }
 
+/**
+ * Escapes untrusted text for safe interpolation into Telegram Bot API `parse_mode: 'HTML'` messages.
+ * Must be applied strictly once at the HTML output boundary (never on stored DB values).
+ */
+export function escapeTelegramHtml(raw: string): string {
+  return String(raw)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 export class EdgeBotRouter {
   private readonly users: UserRepository;
   private readonly plans: PlanRepository;
@@ -391,7 +404,7 @@ export class EdgeBotRouter {
         text: [
           '<b>پروفایل کاربری</b>',
           `شناسه تلگرام: <code>${user.telegram_id}</code>`,
-          `نام: ${user.first_name}`,
+          `نام: ${escapeTelegramHtml(user.first_name)}`,
           `تعداد لایسنس‌ها: <b>${licenses.length}</b>`,
           `نقش کاربری: <b>${admin ? admin.role : 'customer'}</b>`,
         ].join('\n'),

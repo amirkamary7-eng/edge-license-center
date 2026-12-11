@@ -24,12 +24,15 @@ export interface WorkerEnv {
   ALLOW_INSECURE_LOCAL_HTTP?: string;
 
   /**
-   * Future-phase Cloudflare Worker Secrets (configured ONLY via `wrangler secret put`).
-   * Unused while TELEGRAM_CONNECTIVITY_STATUS is "unverified" and
-   * COMMERCIAL_OPERATIONS_ENABLED is "false".
+   * Runtime Cloudflare Worker Secrets (configured ONLY via `wrangler secret put`).
+   * NEVER placed in `wrangler.toml`, source code, `GatewayConfig`, logs, or responses.
    */
   TELEGRAM_BACKEND_URL?: string;
   GATEWAY_BACKEND_SHARED_SECRET?: string;
+  HANDOFF_HMAC_KEYS_JSON?: string;
+  HANDOFF_ACTIVE_KID?: string;
+  HANDOFF_TOKEN_TTL_SECONDS?: string;
+  HANDOFF_DEVICE_RATE_LIMIT_MAX?: string;
 }
 
 export interface GatewayConfig {
@@ -42,6 +45,7 @@ export interface GatewayConfig {
   maxTimestampSkewSeconds: number;
   rateLimitMaxRequests: number;
   rateLimitWindowSeconds: number;
+  handoffDeviceRateLimitMax: number;
   telegramConnectivityStatus: TelegramConnectivityStatus;
   commercialOperationsEnabled: boolean;
   allowInsecureLocalHttp: boolean;
@@ -59,7 +63,9 @@ export type GatewayErrorCode =
   | 'MISSING_AUTHENTICATION'
   | 'INVALID_AUTHENTICATION'
   | 'MALFORMED_REQUEST'
+  | 'REPLAY_DETECTED'
   | 'RATE_LIMIT_EXCEEDED'
+  | 'HANDOFF_SIGNING_UNAVAILABLE'
   | 'TELEGRAM_BACKEND_UNVERIFIED'
   | 'COMMERCIAL_OPERATIONS_DISABLED'
   | 'UPSTREAM_UNAVAILABLE'
@@ -105,9 +111,31 @@ export interface GatewayClientRequestBody {
   payload?: Record<string, unknown>;
 }
 
+export interface TrialHandoffRequestBody {
+  purpose: 'trial_activation';
+  deviceId: string;
+  clientVersion: string;
+}
+
+export interface TrialHandoffResponseBody {
+  ok: true;
+  requestId: string;
+  timestamp: string;
+  handoff: {
+    token: string;
+    version: number;
+    kid: number;
+    exp: number;
+    expiresAt: string;
+    ttlSeconds: number;
+    fp160: string;
+  };
+}
+
 export interface VerifiedDeviceAuth {
   scheme: 'device-ecdsa-p256';
   deviceId: string;
+  deviceFp160: string;
   timestamp: number;
   nonce: string;
   signatureVerified: boolean;

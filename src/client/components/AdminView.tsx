@@ -18,6 +18,7 @@ import type {
 } from '../../shared/types';
 import { apiClient, type FinancialReportResponse } from '../api';
 import { copy, type Locale } from '../i18n';
+import { ServerlessProvisioningCard } from './ServerlessProvisioningCard';
 
 type AdminTab =
   | 'overview'
@@ -893,6 +894,9 @@ export function AdminView({ locale, adminRole }: AdminViewProps) {
                   </form>
                 </section>
               )}
+
+              {/* Owner-Only Telegram Serverless Secret Provisioning Client */}
+              {adminRole === 'super_admin' && <ServerlessProvisioningCard locale={locale} />}
 
               {/* Active Admins Table */}
               <section className="bg-[#0E1525] border border-[#1F2C47] rounded-xl overflow-hidden">

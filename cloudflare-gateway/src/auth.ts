@@ -1,3 +1,8 @@
+import {
+  computeDeviceFp160Hex,
+  constantTimeEqualBytes,
+  isCanonicalP256SpkiBytes,
+} from './handoffCrypto';
 import type { VerifiedDeviceAuth } from './types';
 import { GatewayHttpError } from './validation';
 
@@ -95,11 +100,11 @@ export async function verifyDevicePublicKeyAuth(params: {
 
   const spkiBytes = decodeBase64ToBytes(publicKeyB64);
   const signatureBytes = decodeBase64ToBytes(signatureB64);
-  if (!spkiBytes || spkiBytes.byteLength < 64 || spkiBytes.byteLength > 256) {
+  if (!spkiBytes || !isCanonicalP256SpkiBytes(spkiBytes)) {
     throw new GatewayHttpError(
       401,
       'INVALID_AUTHENTICATION',
-      'X-Device-Public-Key must be a valid base64-encoded SPKI ECDSA P-256 public key.'
+      'X-Device-Public-Key must be a canonical 91-byte uncompressed RFC 5480 SPKI ECDSA P-256 public key.'
     );
   }
   if (!signatureBytes || signatureBytes.byteLength !== 64) {
@@ -116,14 +121,18 @@ export async function verifyDevicePublicKeyAuth(params: {
       'spki',
       spkiBytes,
       { name: 'ECDSA', namedCurve: 'P-256' },
-      false,
+      true,
       ['verify']
     );
+    const canonicalReExport = new Uint8Array(await crypto.subtle.exportKey('spki', cryptoKey));
+    if (!constantTimeEqualBytes(spkiBytes, canonicalReExport)) {
+      throw new Error('NON_CANONICAL_SPKI_ENCODING');
+    }
   } catch {
     throw new GatewayHttpError(
       401,
       'INVALID_AUTHENTICATION',
-      'Failed to import ECDSA P-256 SPKI public key.'
+      'Failed to import or validate canonical ECDSA P-256 SPKI public key.'
     );
   }
 
@@ -152,9 +161,12 @@ export async function verifyDevicePublicKeyAuth(params: {
     );
   }
 
+  const deviceFp160 = await computeDeviceFp160Hex(spkiBytes);
+
   return {
     scheme: 'device-ecdsa-p256',
     deviceId,
+    deviceFp160,
     timestamp: params.timestamp,
     nonce,
     signatureVerified: true,

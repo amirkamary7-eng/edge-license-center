@@ -16,4 +16,15 @@ data/
 *.sqlite-shm
 *.pem
 *.key
-
+*.p12
+*.pfx
+.secrets/
+.tgcloud/
+.wrangler/
+.dev.vars
+.dev.vars.*
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

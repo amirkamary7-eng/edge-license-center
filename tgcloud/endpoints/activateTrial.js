@@ -8,13 +8,12 @@
  * Enforces all Phase 1.7.0.5 / Phase 1.7.1 Step 1.2 invariants:
  * 1. Relies exclusively on platform-verified `ctx.initData.user` and `ctx.initData.start_param`.
  * 2. Official Runtime Secret Contract (`resolveRuntimeSecrets`):
- *    - In production Telegram Serverless V8 isolates (`process.env` does NOT exist and `ctx`
- *      only contains `{ initData }`), loads cryptographic keys from `tgcloud` persistent `kv`
- *      (`await kv.get('secrets:trial_config', { consistent: true })`).
- *    - Allows explicit `ctx.secretOverride` injection ONLY for local unit/integration testing.
- *    - Removes unsupported `process.env` and `ctx.env` fallback paths.
- *    - Validates BOTH the HMAC key material (minimum 16 bytes) and RSA-2048 PKCS#8 private key
- *      via `crypto.subtle.importKey` BEFORE writing any database rows (fail-closed preflight).
+ *    - Loads cryptographic keys exclusively from `tgcloud` persistent `kv`
+ *      (`await kv.get('secrets:trial_config')` with a 60s isolate cache and single-flight
+ *      10s-cooldown `{ consistent: true }` refresh on unknown `kid`).
+ *    - Zero `process.env`, `ctx.env`, `ctx.secretOverride`, or test-only runtime hooks.
+ *    - Validates BOTH the HMAC key material (strictly 32 bytes / 256 bits) and RSA-2048
+ *      PKCS#8 private key via `crypto.subtle.importKey` BEFORE writing any database rows.
  * 3. Verifies the 48-byte (64-char Base64URL) HMAC-SHA256-128 handoff token (`ver_kid`, `exp`, `attempt_id`, `fp160`, `tag128`).
  * 4. Consumes `attempt_id` once in `request_nonces` via single-statement `ON CONFLICT DO NOTHING RETURNING`.
  * 5. Crash-Safe Activation State Machine (No multi-statement SQLite transactions exist in `@tgcloud/cli` `sdk/db`):
@@ -92,23 +91,13 @@ function parseSecretRecord(rawRecord) {
 
 /**
  * Resolves cryptographic keys strictly according to the official `tgcloud` V8 isolate runtime contract:
- * - Production: `await kv.get('secrets:trial_config')` with a bounded 60-second isolate cache
+ * - Exclusively loads from persistent `kv` (`secrets:trial_config`) with a bounded 60-second isolate cache
  *   (`TRIAL_SECRETS_CACHE_TTL_MS`), single-flight deduplication, and a 10-second cooldown
  *   (`TRIAL_SECRETS_REFRESH_COOLDOWN_MS`) on `{ consistent: true }` refreshes when an unknown
  *   `kid` is presented (preventing refresh amplification / DoS against rate-limited consistent KV reads).
- * - Isolated Local Testing: explicit `ctx.secretOverride` (or legacy test alias `ctx.env`).
- * - Zero `process.env` fallback (Node.js `process.env` does not exist in `tgcloud` V8 isolates).
+ * - Zero `process.env`, `ctx.env`, or `ctx.secretOverride` fallbacks.
  */
-async function resolveRuntimeSecrets(ctx, kvClient, nowMs, forceConsistentRefresh = false) {
-  const testOverride = ctx?.secretOverride ?? ctx?.env;
-  if (testOverride && typeof testOverride === 'object') {
-    return {
-      ...parseSecretRecord(testOverride),
-      fromCache: false,
-      refreshThrottled: false,
-    };
-  }
-
+async function resolveRuntimeSecrets(kvClient, nowMs, forceConsistentRefresh = false) {
   if (
     !forceConsistentRefresh &&
     cachedKvSecretEntry &&
@@ -286,9 +275,9 @@ async function bestEffortCompensatingCleanup(dbClient, params) {
 }
 
 export default async function activateTrial(input = {}, ctx = {}) {
-  const dbClient = ctx?.db ?? defaultSdkDb;
-  const kvClient = ctx?.kv ?? defaultSdkKv;
-  const nowMs = typeof ctx?.now === 'function' ? ctx.now() : Date.now();
+  const dbClient = defaultSdkDb;
+  const kvClient = defaultSdkKv;
+  const nowMs = Date.now();
   const nowSec = Math.floor(nowMs / 1000);
   const nowIso = new Date(nowSec * 1000).toISOString();
 
@@ -348,7 +337,7 @@ export default async function activateTrial(input = {}, ctx = {}) {
   }
 
   // 2. Load and cryptographically pre-validate runtime secrets BEFORE any database writes (fail-closed)
-  let secrets = await resolveRuntimeSecrets(ctx, kvClient, nowMs, false);
+  let secrets = await resolveRuntimeSecrets(kvClient, nowMs, false);
   let keyConfigCheck = await validateServerSigningConfig({
     handoffKeyMap: secrets.handoffKeyMap,
     trialRsaPrivateKeyPem: secrets.trialRsaPrivateKeyPem,
@@ -382,7 +371,7 @@ export default async function activateTrial(input = {}, ctx = {}) {
   // If the token uses a newly rotated `kid` that was not in the 60s isolate cache,
   // immediately invalidate the cache and perform a single `{ consistent: true }` KV reload.
   if (!tokenCheck.ok && tokenCheck.reason === 'UNKNOWN_HANDOFF_KEY_ID' && secrets.fromCache) {
-    secrets = await resolveRuntimeSecrets(ctx, kvClient, nowMs, true);
+    secrets = await resolveRuntimeSecrets(kvClient, nowMs, true);
     keyConfigCheck = await validateServerSigningConfig({
       handoffKeyMap: secrets.handoffKeyMap,
       trialRsaPrivateKeyPem: secrets.trialRsaPrivateKeyPem,
@@ -620,10 +609,6 @@ export default async function activateTrial(input = {}, ctx = {}) {
         })
         .onConflictDoNothing()
         .run();
-
-      if (typeof ctx?.simulateFaultAfterTrialInsert === 'function') {
-        await ctx.simulateFaultAfterTrialInsert();
-      }
 
       await safeRecordAudit(dbClient, {
         actorType: 'user',

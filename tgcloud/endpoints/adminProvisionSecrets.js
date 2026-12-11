@@ -34,6 +34,7 @@
 
 import { EndpointError, db as defaultSdkDb, kv as defaultSdkKv } from 'sdk';
 import { and, eq } from 'sdk/db';
+import { ConfiguredBackendOwnerTelegramId } from '../lib/ownerConfig.js';
 import {
   bytesToHex,
   constantTimeEqualAscii,
@@ -46,6 +47,8 @@ import {
   clearTrialSecretsCache,
 } from './activateTrial.js';
 
+export { ConfiguredBackendOwnerTelegramId };
+
 export const ADMIN_OWNER_KV_KEY = 'config:owner_telegram_id';
 export const ADMIN_CHALLENGE_SCOPE = 'admin_provision_challenge';
 export const ADMIN_CHALLENGE_TTL_SECONDS = 120; // 2-minute one-time challenge window
@@ -54,29 +57,6 @@ export const ADMIN_AUTH_DATE_MAX_FUTURE_SKEW_SECONDS = 30; // Max 30s future clo
 export const ADMIN_MAX_PAYLOAD_BYTES = 16_384; // 16 KB strict payload size ceiling
 export const ADMIN_MAX_HMAC_KEY_SLOTS = 16; // Slots 0..15
 export const ADMIN_MAX_RSA_PEM_CHARS = 4_096;
-
-/**
- * Authoritative backend-compiled Owner Telegram ID (`AMIRBTC`).
- * Precedence 1: When set to the owner's numeric Telegram user ID (a non-secret public
- * identifier) prior to `tgcloud deploy`, provides a deterministic bootstrap identity
- * that works immediately even when persistent `kv` is completely uninitialized.
- * Precedence 2: When null, resolves from backend-only `kv.get('config:owner_telegram_id', { consistent: true })`.
- * Never reads from `ctx` or `input` so neither undocumented context properties nor
- * untrusted callers can influence the owner ID.
- */
-export let ConfiguredBackendOwnerTelegramId = null;
-
-export function setConfiguredBackendOwnerTelegramId(ownerTelegramId) {
-  if (ownerTelegramId === null || ownerTelegramId === undefined) {
-    ConfiguredBackendOwnerTelegramId = null;
-    return;
-  }
-  const candidate = String(ownerTelegramId).trim();
-  if (!/^\d{4,20}$/.test(candidate)) {
-    throw new TypeError('ConfiguredBackendOwnerTelegramId must be a 4..20 digit numeric string or null');
-  }
-  ConfiguredBackendOwnerTelegramId = candidate;
-}
 
 const TOP_LEVEL_ISSUE_KEYS = new Set(['action']);
 const TOP_LEVEL_PROVISION_KEYS = new Set([
@@ -351,9 +331,9 @@ function validateAndNormalizeProvisionConfig(rawConfig) {
 }
 
 export default async function adminProvisionSecrets(input = {}, ctx = {}) {
-  const dbClient = ctx?.db ?? defaultSdkDb;
-  const kvClient = ctx?.kv ?? defaultSdkKv;
-  const nowMs = typeof ctx?.now === 'function' ? ctx.now() : Date.now();
+  const dbClient = defaultSdkDb;
+  const kvClient = defaultSdkKv;
+  const nowMs = Date.now();
   const nowSec = Math.floor(nowMs / 1000);
   const nowIso = new Date(nowSec * 1000).toISOString();
 

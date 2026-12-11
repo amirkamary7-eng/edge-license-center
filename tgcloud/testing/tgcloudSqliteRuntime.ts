@@ -560,5 +560,32 @@ export function createTgcloudSqliteClient(sqlite: Database.Database) {
 }
 
 const defaultMemoryDb = new Database(':memory:');
-export const db = createTgcloudSqliteClient(defaultMemoryDb);
-export const kv = createTgcloudKvMock();
+let activeSdkDb: Record<string, unknown> = createTgcloudSqliteClient(defaultMemoryDb);
+let activeSdkKv: Record<string, unknown> = createTgcloudKvMock();
+
+export function setActiveTestSdkRuntime(runtime: {
+  db?: Record<string, unknown>;
+  kv?: Record<string, unknown>;
+}): void {
+  if (runtime.db) {
+    activeSdkDb = runtime.db;
+  }
+  if (runtime.kv) {
+    activeSdkKv = runtime.kv;
+  }
+}
+
+export const db = new Proxy({} as ReturnType<typeof createTgcloudSqliteClient>, {
+  get(_target, prop, receiver) {
+    const value = Reflect.get(activeSdkDb, prop, receiver);
+    return typeof value === 'function' ? value.bind(activeSdkDb) : value;
+  },
+});
+
+export const kv = new Proxy({} as ReturnType<typeof createTgcloudKvMock>, {
+  get(_target, prop, receiver) {
+    const value = Reflect.get(activeSdkKv, prop, receiver);
+    return typeof value === 'function' ? value.bind(activeSdkKv) : value;
+  },
+});
+

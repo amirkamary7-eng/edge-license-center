@@ -20,6 +20,12 @@ import type {
   UserStatus,
 } from '../shared/types';
 
+export interface TelegramServerlessCallError {
+  message?: string;
+  type?: string;
+  parameters?: Record<string, unknown>;
+}
+
 declare global {
   interface Window {
     Telegram?: {
@@ -28,6 +34,13 @@ declare global {
         ready?: () => void;
         expand?: () => void;
         themeParams?: Record<string, string>;
+        Serverless?: {
+          call: (
+            endpoint: string,
+            payload: Record<string, unknown>,
+            callback: (err: TelegramServerlessCallError | null, result?: unknown) => void
+          ) => void;
+        };
       };
     };
   }

@@ -4,6 +4,7 @@ import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createApiApp } from '../src/server/app';
+import { escapeTelegramHtml } from '../src/server/bot/commands';
 import type {
   AnswerCallbackQueryParams,
   SendMessageParams,
@@ -713,5 +714,103 @@ describe('Phase 1.2 Staging Integration — @EDGE_LicenceBot E2E, Poller, Notifi
 
     expect(slowBot.sent.length).toBe(2);
     expect([s1, s2].filter((x) => x === null).length).toBe(1);
+  });
+
+  it('escapes malicious and special-character Telegram display names once at HTML output boundary in /profile and menu:profile', async () => {
+    // 1. Direct unit check of escapeTelegramHtml covering &, <, >, ", '
+    expect(escapeTelegramHtml(`A & B <tag attr="x"> 'quote'`)).toBe(
+      'A &amp; B &lt;tag attr=&quot;x&quot;&gt; &#39;quote&#39;'
+    );
+    expect(escapeTelegramHtml('Amir 123 فارسی')).toBe('Amir 123 فارسی');
+
+    const db = openDatabase(':memory:');
+    runMigrations(db);
+    const botClient = new RecordingBotClient();
+    const webhookSecret = 'html-escape-webhook-secret-12345';
+
+    const env = loadEnv({
+      NODE_ENV: 'test',
+      APP_URL: 'https://staging.edge-license.example.com',
+      PAYMENT_VERIFICATION_MODE: 'DRY_RUN',
+      LICENSE_ISSUANCE_MODE: 'DRY_RUN',
+      TELEGRAM_WEBHOOK_SECRET: webhookSecret,
+      TELEGRAM_BOT_SEND_ENABLED: 'false',
+      RATE_LIMIT_ENABLED: 'false',
+    });
+
+    const app = createApiApp({ db, env, botClient });
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') throw new Error('Bind failed');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    cleanups.push(async () => {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      db.close();
+    });
+
+    const sendWebhook = async (updateId: number, payload: Record<string, unknown>) => {
+      const res = await fetch(`${baseUrl}/api/v1/bot/webhook`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Telegram-Bot-Api-Secret-Token': webhookSecret,
+        },
+        body: JSON.stringify({ update_id: updateId, ...payload }),
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as {
+        ok: boolean;
+        reply?: { text: string; parseMode: string };
+      };
+    };
+
+    // 2. Malicious HTML injection payload in first_name via /profile
+    const maliciousName = `<b>Admin</b><a href="https://evil.example">Click</a><script>alert('xss')</script>`;
+    const res1 = await sendWebhook(9001, {
+      message: {
+        message_id: 1,
+        from: { id: 88990011, first_name: maliciousName, username: 'attacker_test', language_code: 'fa' },
+        chat: { id: 88990011, type: 'private' },
+        text: '/profile',
+      },
+    });
+    expect(res1.reply?.parseMode).toBe('HTML');
+    expect(res1.reply?.text).toContain('<b>پروفایل کاربری</b>');
+    expect(res1.reply?.text).toContain('<code>88990011</code>');
+    expect(res1.reply?.text).toContain(
+      'نام: &lt;b&gt;Admin&lt;/b&gt;&lt;a href=&quot;https://evil.example&quot;&gt;Click&lt;/a&gt;&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;'
+    );
+    expect(res1.reply?.text).not.toContain('<script>');
+    expect(res1.reply?.text).not.toContain('<a href=');
+
+    // 3. Special characters (&, quotes, angle brackets) via callback menu:profile + single-escape verification
+    const specialName = `O'Reilly & "EDGE" <v1>`;
+    const res2 = await sendWebhook(9002, {
+      callback_query: {
+        id: 'cb-profile-special-1',
+        from: { id: 88990022, first_name: specialName, language_code: 'en' },
+        data: 'menu:profile',
+      },
+    });
+    expect(res2.reply?.text).toContain('نام: O&#39;Reilly &amp; &quot;EDGE&quot; &lt;v1&gt;');
+    expect(res2.reply?.text).not.toContain('&amp;amp;');
+    expect(res2.reply?.text).not.toContain('&amp;lt;');
+
+    // Repeat call for same user verifies raw value in SQLite is never double-escaped across invocations
+    const res3 = await sendWebhook(9003, {
+      message: {
+        message_id: 2,
+        from: { id: 88990022, first_name: specialName, language_code: 'en' },
+        chat: { id: 88990022, type: 'private' },
+        text: '/profile',
+      },
+    });
+    expect(res3.reply?.text).toContain('نام: O&#39;Reilly &amp; &quot;EDGE&quot; &lt;v1&gt;');
+    expect(res3.reply?.text).not.toContain('&amp;#39;');
+
+    const storedUser = new UserRepository(db).findByTelegramId('88990022');
+    expect(storedUser?.first_name).toBe(specialName);
   });
 });

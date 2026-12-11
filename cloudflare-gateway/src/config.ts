@@ -11,6 +11,8 @@ const DEFAULT_MAX_TIMESTAMP_SKEW_SECONDS = 60;
 const HARD_CAP_TIMESTAMP_SKEW_SECONDS = 300;
 const DEFAULT_RATE_LIMIT_MAX_REQUESTS = 60;
 const DEFAULT_RATE_LIMIT_WINDOW_SECONDS = 60;
+const DEFAULT_HANDOFF_DEVICE_RATE_LIMIT_MAX = 10;
+const HARD_CAP_HANDOFF_DEVICE_RATE_LIMIT_MAX = 120;
 
 function parseBoundedInt(
   raw: string | undefined,
@@ -107,6 +109,12 @@ export function resolveGatewayConfig(env: WorkerEnv): GatewayConfig {
       DEFAULT_RATE_LIMIT_WINDOW_SECONDS,
       1,
       3_600
+    ),
+    handoffDeviceRateLimitMax: parseBoundedInt(
+      env.HANDOFF_DEVICE_RATE_LIMIT_MAX,
+      DEFAULT_HANDOFF_DEVICE_RATE_LIMIT_MAX,
+      1,
+      HARD_CAP_HANDOFF_DEVICE_RATE_LIMIT_MAX
     ),
     telegramConnectivityStatus,
     commercialOperationsEnabled,
