@@ -2,31 +2,100 @@
 
 @layer base {
   :root {
-    --bg-canvas: #07090f;
-    --bg-surface: #0e1525;
-    --bg-elevated: #131c31;
-    --border-hairline: #1f2c47;
-    --accent-gold: #d4af37;
-    --accent-gold-hover: #e5c454;
-    --accent-turquoise: #14b8a6;
-    --text-primary: #f3f4f6;
-    --text-secondary: #9ca3af;
+    /* EDGE Obsidian & Champagne Gold Design Tokens (Phase 1.8.2 / 1.8.3) */
+    --edge-bg-canvas: #03060b;
+    --edge-surface-1: #080e18;
+    --edge-surface-2: #0d1522;
+    --edge-surface-elevated: #121c2b;
+    --edge-border-subtle: rgba(255, 255, 255, 0.08);
+    --edge-border-strong: rgba(255, 255, 255, 0.14);
+    --edge-border-gold: rgba(212, 175, 55, 0.3);
+    --edge-border-turquoise: rgba(32, 178, 170, 0.3);
+
+    --edge-gold: #d4af37;
+    --edge-gold-light: #f0d27a;
+    --edge-turquoise: #20b2aa;
+    --edge-turquoise-light: #55d6c8;
+
+    --edge-text-primary: #f3f5f8;
+    --edge-text-secondary: #9aa6ba;
+    --edge-text-muted: #64748b;
+
+    --edge-warning: #eab308;
+    --edge-danger: #ef4444;
+
+    /* Legacy token aliases preserved for existing components (e.g., AdminView) */
+    --bg-canvas: var(--edge-bg-canvas);
+    --bg-surface: var(--edge-surface-1);
+    --bg-elevated: var(--edge-surface-elevated);
+    --border-hairline: #172336;
+    --accent-gold: var(--edge-gold);
+    --accent-gold-hover: var(--edge-gold-light);
+    --accent-turquoise: var(--edge-turquoise);
+    --text-primary: var(--edge-text-primary);
+    --text-secondary: var(--edge-text-secondary);
+
+    /* Telegram WebApp viewport & safe-area custom properties */
+    --edge-viewport-height: var(--tg-viewport-stable-height, 100dvh);
+    --edge-safe-top: max(
+      env(safe-area-inset-top, 0px),
+      var(--tg-safe-area-inset-top, 0px),
+      var(--tg-content-safe-area-inset-top, 0px)
+    );
+    --edge-safe-bottom: max(
+      env(safe-area-inset-bottom, 0px),
+      var(--tg-safe-area-inset-bottom, 0px),
+      var(--tg-content-safe-area-inset-bottom, 0px)
+    );
+    --edge-safe-start: max(
+      env(safe-area-inset-left, 0px),
+      var(--tg-safe-area-inset-left, 0px)
+    );
+    --edge-safe-end: max(
+      env(safe-area-inset-right, 0px),
+      var(--tg-safe-area-inset-right, 0px)
+    );
+    --edge-bottom-nav-height: 60px;
+
+    /* Motion tokens (compositor-only, low-end Android friendly) */
+    --edge-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+    --edge-duration-fast: 140ms;
+    --edge-duration-normal: 180ms;
   }
 
   html {
-    background-color: var(--bg-canvas);
-    color: var(--text-primary);
+    background-color: var(--edge-bg-canvas);
+    color: var(--edge-text-primary);
     font-family: 'Vazirmatn', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    -webkit-tap-highlight-color: transparent;
+    text-size-adjust: 100%;
   }
 
   html[dir='ltr'] {
     font-family: 'Plus Jakarta Sans', 'Vazirmatn', system-ui, -apple-system, sans-serif;
   }
 
+  body {
+    margin: 0;
+    min-height: var(--edge-viewport-height);
+    background-color: var(--edge-bg-canvas);
+    color: var(--edge-text-primary);
+    overscroll-behavior-y: none;
+  }
+
   code,
   pre,
   .font-mono {
     font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible {
+    outline: 2px solid var(--edge-gold);
+    outline-offset: 2px;
   }
 }
 
@@ -36,4 +105,80 @@
 
 .text-balance {
   text-wrap: balance;
+}
+
+/* Safe-area utility hooks for Telegram iOS / Android WebViews */
+.edge-viewport {
+  min-height: var(--edge-viewport-height);
+  padding-top: var(--edge-safe-top);
+}
+
+.edge-safe-bottom-bar {
+  padding-bottom: var(--edge-safe-bottom);
+}
+
+.edge-main-clearance {
+  padding-bottom: calc(var(--edge-bottom-nav-height) + var(--edge-safe-bottom) + 24px);
+}
+
+/* Restrained Obsidian -> Deep Navy hero surface gradient */
+.edge-hero-surface {
+  background: linear-gradient(160deg, #0d1522 0%, #080e18 62%, #050a12 100%);
+}
+
+/* Lightweight compositor-only transitions */
+@keyframes edge-view-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes edge-sheet-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 18px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes edge-skeleton-fade {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+
+.edge-view-transition {
+  animation: edge-view-enter var(--edge-duration-normal) var(--edge-ease-out) both;
+  will-change: opacity, transform;
+}
+
+.edge-sheet-transition {
+  animation: edge-sheet-enter var(--edge-duration-normal) var(--edge-ease-out) both;
+  will-change: opacity, transform;
+}
+
+.edge-skeleton-pulse {
+  animation: edge-skeleton-fade 1.5s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .edge-view-transition,
+  .edge-sheet-transition,
+  .edge-skeleton-pulse {
+    animation: none !important;
+    transition: none !important;
+    will-change: auto;
+  }
 }
