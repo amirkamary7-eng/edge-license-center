@@ -15,6 +15,15 @@ export const EDGE_CHROME_COLORS = {
   bottomBar: '#080E18',
 } as const;
 
+export const EDGE_CHROME_COLORS_BY_THEME = {
+  dark: EDGE_CHROME_COLORS,
+  light: {
+    header: '#F5F7FB',
+    background: '#F5F7FB',
+    bottomBar: '#FFFFFF',
+  },
+} as const;
+
 export interface TelegramSafeAreaInset {
   top?: number;
   bottom?: number;
@@ -29,6 +38,7 @@ export interface TelegramUnsafeUserPreview {
   username?: string;
   language_code?: string;
   photo_url?: string;
+  is_premium?: boolean;
 }
 
 export interface TelegramBackButton {
@@ -98,8 +108,11 @@ export interface TelegramRuntimeSnapshot {
   /** Display-only hint before backend session resolves. NEVER used for auth. */
   displayUserHint: {
     firstName: string | null;
+    lastName: string | null;
     username: string | null;
+    languageCode: string | null;
     photoUrl: string | null;
+    isPremium: boolean;
   };
 }
 
@@ -191,11 +204,20 @@ export function detectTelegramRuntime(opts?: {
         typeof unsafeUser?.first_name === 'string' && unsafeUser.first_name.trim()
           ? unsafeUser.first_name.trim()
           : null,
+      lastName:
+        typeof unsafeUser?.last_name === 'string' && unsafeUser.last_name.trim()
+          ? unsafeUser.last_name.trim()
+          : null,
       username:
         typeof unsafeUser?.username === 'string' && unsafeUser.username.trim()
           ? unsafeUser.username.trim()
           : null,
+      languageCode:
+        typeof unsafeUser?.language_code === 'string' && unsafeUser.language_code.trim()
+          ? unsafeUser.language_code.trim()
+          : null,
       photoUrl,
+      isPremium: Boolean(unsafeUser?.is_premium),
     },
   };
 }
@@ -244,6 +266,29 @@ export function syncViewportAndSafeAreas(
   if (right > 0) style.setProperty('--edge-safe-end', `${right}px`);
 }
 
+export function syncTelegramThemeColors(
+  theme: 'dark' | 'light',
+  webApp: TelegramWebAppLike | null = getTelegramWebApp()
+): void {
+  if (!webApp) return;
+  const palette = EDGE_CHROME_COLORS_BY_THEME[theme];
+  try {
+    webApp.setHeaderColor?.(palette.header);
+  } catch {
+    // Supported in Telegram WebApp 6.1+
+  }
+  try {
+    webApp.setBackgroundColor?.(palette.background);
+  } catch {
+    // Supported in Telegram WebApp 6.1+
+  }
+  try {
+    webApp.setBottomBarColor?.(palette.bottomBar);
+  } catch {
+    // Supported in Telegram WebApp 7.10+
+  }
+}
+
 /**
  * Initializes the Telegram WebApp bridge cleanly:
  * - ready(), expand()
@@ -270,23 +315,7 @@ export function initTelegramWebApp(opts?: {
     // Graceful no-op
   }
 
-  try {
-    webApp.setHeaderColor?.(EDGE_CHROME_COLORS.header);
-  } catch {
-    // Supported in Telegram WebApp 6.1+
-  }
-
-  try {
-    webApp.setBackgroundColor?.(EDGE_CHROME_COLORS.background);
-  } catch {
-    // Supported in Telegram WebApp 6.1+
-  }
-
-  try {
-    webApp.setBottomBarColor?.(EDGE_CHROME_COLORS.bottomBar);
-  } catch {
-    // Supported in Telegram WebApp 7.10+
-  }
+  syncTelegramThemeColors('dark', webApp);
 
   const handleViewportChange = () => {
     syncViewportAndSafeAreas(webApp, opts?.rootStyle);

@@ -19,8 +19,8 @@ export interface AppShellProps {
 
 /**
  * Responsive mobile-first application shell for EDGE LICENSE CENTER.
- * - Handles Telegram viewport stability and safe areas (`edge-viewport`, `edge-main-clearance`).
- * - Renders zero desktop sidebar on mobile; expands cleanly to `max-w-[1040px]` on desktop.
+ * - Adapts seamlessly between Pearl Light and Obsidian Glass Dark themes (`bg-[#03060B]` dark class).
+ * - Renders floating BottomNav dock with safe-area bottom clearance.
  */
 export function AppShell({
   header,
@@ -34,13 +34,13 @@ export function AppShell({
   children,
 }: AppShellProps) {
   return (
-    <div className="edge-viewport bg-[#03060B] text-[#F3F5F8] flex flex-col">
+    <div className="edge-viewport bg-[#F5F7FB] dark:bg-[#03060B] text-[var(--edge-text-primary)] flex flex-col">
       <PageHeader {...header} />
 
       {browserDevNotice ? (
         <div
           role="note"
-          className="bg-[#0D1522] border-b border-white/[0.06] text-[#9AA6BA] text-xs"
+          className="bg-[var(--edge-surface-2)] border-b border-[var(--edge-border-subtle)] text-[var(--edge-text-secondary)] text-xs"
         >
           <div className="w-full max-w-[1040px] mx-auto px-4 sm:px-6 py-2 flex items-center justify-between gap-2">
             <span className="truncate">{browserDevNotice}</span>
@@ -51,7 +51,7 @@ export function AppShell({
       {offlineBannerText ? (
         <div
           role="alert"
-          className="bg-[#EAB308]/10 border-b border-[#EAB308]/25 text-[#FDE047] text-xs"
+          className="bg-[#EAB308]/10 border-b border-[#EAB308]/25 text-[var(--edge-warning)] text-xs"
         >
           <div className="w-full max-w-[1040px] mx-auto px-4 sm:px-6 py-2 flex items-center gap-2">
             <WifiOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />

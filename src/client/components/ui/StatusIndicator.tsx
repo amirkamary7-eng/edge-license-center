@@ -28,13 +28,13 @@ const TONE_CONFIG: Record<
   StatusTone,
   { colorClass: string; Icon: typeof Info }
 > = {
-  neutral: { colorClass: 'text-[#9AA6BA]', Icon: Info },
-  gold: { colorClass: 'text-[#F0D27A]', Icon: ShieldCheck },
-  turquoise: { colorClass: 'text-[#55D6C8]', Icon: CheckCircle2 },
-  verified: { colorClass: 'text-[#20B2AA]', Icon: CheckCircle2 },
-  warning: { colorClass: 'text-[#EAB308]', Icon: Clock },
-  danger: { colorClass: 'text-[#F87171]', Icon: AlertCircle },
-  guest: { colorClass: 'text-[#9AA6BA]', Icon: Link2Off },
+  neutral: { colorClass: 'text-[var(--edge-text-secondary)]', Icon: Info },
+  gold: { colorClass: 'text-[var(--edge-gold-light)]', Icon: ShieldCheck },
+  turquoise: { colorClass: 'text-[var(--edge-turquoise-light)]', Icon: CheckCircle2 },
+  verified: { colorClass: 'text-[var(--edge-turquoise)]', Icon: CheckCircle2 },
+  warning: { colorClass: 'text-[var(--edge-warning)]', Icon: Clock },
+  danger: { colorClass: 'text-[var(--edge-danger-text)]', Icon: AlertCircle },
+  guest: { colorClass: 'text-[var(--edge-text-secondary)]', Icon: Link2Off },
 };
 
 /**
@@ -58,10 +58,10 @@ export function StatusIndicator({
       <span className={`${colorClass} whitespace-nowrap`}>{label}</span>
       {detail ? (
         <>
-          <span className="text-[#475569]" aria-hidden="true">
+          <span className="text-[var(--edge-text-muted)]" aria-hidden="true">
             ·
           </span>
-          <span className="text-[#9AA6BA] truncate">{detail}</span>
+          <span className="text-[var(--edge-text-secondary)] truncate">{detail}</span>
         </>
       ) : null}
     </div>

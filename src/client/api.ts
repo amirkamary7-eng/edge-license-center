@@ -7,6 +7,7 @@ import type {
   DeviceRecord,
   LicenseHistoryRecord,
   LicenseRecord,
+  NotificationRecord,
   OrderRecord,
   OrderType,
   PaymentRecord,
@@ -184,6 +185,8 @@ export const apiClient = {
       { method: 'DELETE' }
     ),
   listTickets: () => requestJson<{ tickets: SupportTicketRecord[] }>('/api/v1/support/tickets'),
+  listNotifications: () =>
+    requestJson<{ notifications: NotificationRecord[] }>('/api/v1/notifications'),
   createTicket: (payload: {
     subject: string;
     message: string;

@@ -10,16 +10,15 @@ export interface SurfaceCardProps extends HTMLAttributes<HTMLDivElement> {
 }
 
 const VARIANT_CLASSES: Record<SurfaceVariant, string> = {
-  default: 'bg-[#080E18] border border-white/[0.08]',
-  hero: 'edge-hero-surface border border-[#D4AF37]/25',
-  elevated: 'bg-[#0D1522] border border-white/[0.09]',
-  accentGold: 'bg-[#0D1522] border border-[#D4AF37]/30',
-  accentTurquoise: 'bg-[#0D1522] border border-[#20B2AA]/30',
+  default: 'bg-[var(--edge-surface-1)] border border-[var(--edge-border-subtle)]',
+  hero: 'edge-hero-surface border border-[var(--edge-border-gold)]',
+  elevated: 'bg-[var(--edge-surface-2)] border border-[var(--edge-border-strong)]',
+  accentGold: 'bg-[var(--edge-surface-2)] border border-[var(--edge-border-gold)]',
+  accentTurquoise: 'bg-[var(--edge-surface-2)] border border-[var(--edge-border-turquoise)]',
 };
 
 /**
- * Single-elevation structural surface.
- * Uses subtle hairline borders and whitespace rather than nested cards or heavy shadows.
+ * Single-elevation structural surface reacting cleanly to Light & Obsidian Dark themes.
  */
 export function SurfaceCard({
   variant = 'default',

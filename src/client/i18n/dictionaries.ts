@@ -1,6 +1,6 @@
 /**
  * EDGE LICENSE CENTER by AMIRBTC (@EDGE_LicenceBot)
- * Typed Persian & English Shell Dictionaries — Phase 1.8.3 (Phase A)
+ * Typed Persian & English Shell Dictionaries — Phase 1.8.3 / 1.8.3.6
  *
  * Both `fa` and `en` strictly satisfy `ShellDictionary` at compile time
  * and are verified by automated recursive key-parity tests.
@@ -28,6 +28,13 @@ export interface ShellDictionary {
     support: string;
     account: string;
   };
+  navTabs: {
+    home: string;
+    subscription: string;
+    devices: string;
+    support: string;
+    account: string;
+  };
   routes: {
     orders: string;
     checkout: string;
@@ -37,6 +44,7 @@ export interface ShellDictionary {
     trialHandoff: string;
     accountPairing: string;
     notifications: string;
+    settings: string;
     owner: string;
   };
   common: {
@@ -60,6 +68,9 @@ export interface ShellDictionary {
     authenticatedStatus: string;
     unauthenticatedStatus: string;
     phasePreparedBadge: string;
+    copy: string;
+    copied: string;
+    versionLabel: string;
   };
   home: {
     guestTitle: string;
@@ -80,6 +91,26 @@ export interface ShellDictionary {
     actionContactSupport: string;
     recentActivityTitle: string;
     recentActivityEmpty: string;
+    proBadge: string;
+    freeBadge: string;
+    telegramPremiumLabel: string;
+    connectedBannerTitle: string;
+    unlinkedBannerTitle: string;
+    unlinkedBannerBody: string;
+    activeSubLabel: string;
+    pendingSubLabel: string;
+    expiredSubLabel: string;
+    freeSubLabel: string;
+    expiresLabel: string;
+    remainingDaysUnit: string;
+    deviceQuotaLabel: string;
+    lastConnectionLabel: string;
+    noDevicesBound: string;
+    notificationsLabel: string;
+    unreadLabel: string;
+    renewCta: string;
+    upgradeCta: string;
+    completeOrderCta: string;
   };
   subscription: {
     title: string;
@@ -94,6 +125,38 @@ export interface ShellDictionary {
     deviceSingular: string;
     devicePlural: string;
     savePrefix: string;
+    recommendedBadge: string;
+    bestValueBadge: string;
+    popularBadge: string;
+    starterBadge: string;
+    prevPlanLabel: string;
+    nextPlanLabel: string;
+    carouselHint: string;
+    purchaseCta: string;
+    renewCta: string;
+    activePlanBanner: string;
+    pendingOrderBanner: string;
+    expiredPlanBanner: string;
+    featureRsa: string;
+    featurePolygon: string;
+    featureSupport: string;
+    senderWalletLabel: string;
+    senderWalletPlaceholder: string;
+    senderWalletError: string;
+    walletHintOptional: string;
+    walletHintRequired: string;
+    checkoutTitle: string;
+    exactPayableLabel: string;
+    destinationWalletLabel: string;
+    usdcContractLabel: string;
+    txHashLabel: string;
+    txHashPlaceholder: string;
+    submitTxCta: string;
+    txSubmitting: string;
+    txSuccessDryRun: string;
+    txSuccessLive: string;
+    authRequiredCheckout: string;
+    noOrderYet: string;
   };
   devices: {
     title: string;
@@ -101,6 +164,35 @@ export interface ShellDictionary {
     emptyTitle: string;
     emptyDescription: string;
     connectCta: string;
+    slotsUsedLabel: string;
+    activeStatus: string;
+    inactiveStatus: string;
+    lastSeenLabel: string;
+    androidLabel: string;
+    appVersionLabel: string;
+    currentDeviceNote: string;
+    unlinkCta: string;
+    unlinkConfirmTitle: string;
+    unlinkConfirmDescription: string;
+    unlinkSuccess: string;
+    pairNotice: string;
+  };
+  notifications: {
+    title: string;
+    subtitle: string;
+    allTab: string;
+    subscriptionTab: string;
+    paymentTab: string;
+    deviceTab: string;
+    supportTab: string;
+    systemTab: string;
+    unreadBadge: string;
+    markReadLocal: string;
+    markAllReadLocal: string;
+    localReadNotice: string;
+    emptyTitle: string;
+    emptyDescription: string;
+    openAction: string;
   };
   support: {
     title: string;
@@ -108,6 +200,45 @@ export interface ShellDictionary {
     emptyTitle: string;
     emptyDescription: string;
     newRequestCta: string;
+    myTicketsTitle: string;
+    categoryLabel: string;
+    categoryNote: string;
+    categories: {
+      subscription: string;
+      payment: string;
+      devices: string;
+      technical: string;
+      other: string;
+    };
+    priorityLabel: string;
+    priorities: {
+      low: string;
+      normal: string;
+      high: string;
+      urgent: string;
+    };
+    subjectLabel: string;
+    subjectPlaceholder: string;
+    messageLabel: string;
+    messagePlaceholder: string;
+    relatedOrderLabel: string;
+    noOrderOption: string;
+    attachmentsLabel: string;
+    attachmentsUnavailable: string;
+    submitCta: string;
+    submitting: string;
+    submitSuccess: string;
+    statuses: {
+      open: string;
+      in_progress: string;
+      resolved: string;
+      closed: string;
+    };
+    initialMessageHeading: string;
+    adminReplyHeading: string;
+    awaitingReplyText: string;
+    followUpUnavailable: string;
+    authRequiredText: string;
   };
   account: {
     title: string;
@@ -115,6 +246,7 @@ export interface ShellDictionary {
     telegramIdLabel: string;
     usernameLabel: string;
     statusLabel: string;
+    languageCodeLabel: string;
     connectionTitle: string;
     connectionNotLinked: string;
     connectionHint: string;
@@ -131,6 +263,37 @@ export interface ShellDictionary {
     closeConfirmTitle: string;
     closeConfirmDescription: string;
     browserCloseUnsupported: string;
+    settingsButtonLabel: string;
+    settingsTitle: string;
+    themeTitle: string;
+    themeSubtitle: string;
+    themes: {
+      dark: string;
+      light: string;
+      system: string;
+    };
+    legalTitle: string;
+    termsTitle: string;
+    termsBody: string;
+    privacyTitle: string;
+    privacyBody: string;
+    aboutTitle: string;
+    aboutBody: string;
+    contactTitle: string;
+    contactBody: string;
+    appVersionLabel: string;
+    appVersionValue: string;
+  };
+  orders: {
+    title: string;
+    subtitle: string;
+    searchPlaceholder: string;
+    ordersHeading: string;
+    paymentsHeading: string;
+    emptyOrders: string;
+    emptyPayments: string;
+    submitTxAction: string;
+    txCountLabel: string;
   };
   secondaryShells: {
     ordersTitle: string;
@@ -171,6 +334,13 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
       support: 'پشتیبانی',
       account: 'حساب',
     },
+    navTabs: {
+      home: 'خانه',
+      subscription: 'اشتراک',
+      devices: 'دستگاه‌ها',
+      support: 'پشتیبانی',
+      account: 'حساب',
+    },
     routes: {
       orders: 'سفارش‌ها و پرداخت‌ها',
       checkout: 'پرداخت اشتراک',
@@ -180,6 +350,7 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
       trialHandoff: 'فعال‌سازی دوره آزمایشی',
       accountPairing: 'اتصال اپلیکیشن EDGE',
       notifications: 'اعلان‌ها',
+      settings: 'تنظیمات',
       owner: 'کنسول مالک',
     },
     common: {
@@ -206,6 +377,9 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
       authenticatedStatus: 'حساب تلگرام فعال',
       unauthenticatedStatus: 'نیازمند ورود تلگرام',
       phasePreparedBadge: 'آماده اتصال در فاز بعدی',
+      copy: 'کپی',
+      copied: 'کپی شد',
+      versionLabel: 'نسخه مینی‌اپ',
     },
     home: {
       guestTitle: 'به مرکز لایسنس EDGE خوش آمدید',
@@ -228,13 +402,33 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
       actionContactSupport: 'تماس با پشتیبانی',
       recentActivityTitle: 'فعالیت‌های اخیر',
       recentActivityEmpty: 'هنوز رویدادی برای این حساب ثبت نشده است.',
+      proBadge: 'PRO',
+      freeBadge: 'FREE',
+      telegramPremiumLabel: 'Telegram Premium',
+      connectedBannerTitle: 'اپلیکیشن EDGE متصل است',
+      unlinkedBannerTitle: 'اپلیکیشن EDGE هنوز متصل نشده است',
+      unlinkedBannerBody: 'برای همگام‌سازی خودکار لایسنس، اپلیکیشن اندروید را متصل کنید.',
+      activeSubLabel: 'اشتراک فعال',
+      pendingSubLabel: 'در انتظار تأیید پرداخت',
+      expiredSubLabel: 'اشتراک منقضی‌شده',
+      freeSubLabel: 'حساب رایگان',
+      expiresLabel: 'انقضا',
+      remainingDaysUnit: 'روز باقی‌مانده',
+      deviceQuotaLabel: 'سهمیه دستگاه‌ها',
+      lastConnectionLabel: 'آخرین اتصال',
+      noDevicesBound: 'بدون دستگاه متصل',
+      notificationsLabel: 'مرکز اعلان‌ها',
+      unreadLabel: 'خوانده‌نشده',
+      renewCta: 'تمدید اشتراک',
+      upgradeCta: 'ارتقا به PRO',
+      completeOrderCta: 'تکمیل پرداخت',
     },
     subscription: {
       title: 'اشتراک و پلن‌ها',
       subtitle: 'تعرفه‌های رسمی دسترسی کامل به اپلیکیشن EDGE by AMIRBTC.',
       emptyTitle: 'اشتراک فعالی ثبت نشده است',
       emptyDescription:
-        'جریان انتخاب پلن و ثبت سفارش در فاز تجاری متصل خواهد شد. تعرفه‌های رسمی زیر از منبع معتبر سیستم خوانده شده‌اند.',
+        'پلن مورد نظر خود را از کارت‌های زیر انتخاب کرده و پرداخت امن Native USDC را ثبت کنید.',
       plansPreviewTitle: 'پلن‌های رسمی',
       plansPreviewHint: 'تسویه امن با Native USDC روی شبکه Polygon PoS',
       viewOrdersCta: 'مشاهده سفارش‌ها و پرداخت‌ها',
@@ -243,6 +437,38 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
       deviceSingular: 'دستگاه اندروید',
       devicePlural: 'دستگاه اندروید',
       savePrefix: 'صرفه‌جویی',
+      recommendedBadge: 'پیشنهادی',
+      bestValueBadge: 'بهترین ارزش',
+      popularBadge: 'محبوب',
+      starterBadge: 'شروع سریع',
+      prevPlanLabel: 'پلن قبلی',
+      nextPlanLabel: 'پلن بعدی',
+      carouselHint: 'کارت‌ها را به چپ و راست بکشید یا از دکمه‌ها استفاده کنید',
+      purchaseCta: 'خرید اشتراک',
+      renewCta: 'تمدید اشتراک',
+      activePlanBanner: 'اشتراک PRO شما فعال است',
+      pendingOrderBanner: 'سفارش باز در انتظار ثبت یا تأیید TxID دارید',
+      expiredPlanBanner: 'اشتراک قبلی شما منقضی شده است؛ همین حالا تمدید کنید',
+      featureRsa: 'امضای دیجیتال آفلاین RSA-2048',
+      featurePolygon: 'تسویه مستقیم Polygon PoS USDC',
+      featureSupport: 'پشتیبانی مستقیم داخل مینی‌اپ',
+      senderWalletLabel: 'آدرس کیف پول مبدأ شما در Polygon PoS (اختیاری در DRY_RUN)',
+      senderWalletPlaceholder: '0x... (۴۲ کاراکتر)',
+      senderWalletError: 'آدرس کیف پول Polygon باید دقیقاً ۴۲ کاراکتر و با 0x شروع شود.',
+      walletHintOptional: 'در حالت فعلی اختیاری است؛ برای حفاظت ضد Front-Running پیشنهاد می‌شود.',
+      walletHintRequired: 'در حالت LIVE وارد کردن آدرس مبدأ الزامی است.',
+      checkoutTitle: 'تسویه امن سفارش',
+      exactPayableLabel: 'مبلغ دقیق قابل پرداخت',
+      destinationWalletLabel: 'کیف پول مقصد AMIRBTC',
+      usdcContractLabel: 'قرارداد Native USDC (Polygon)',
+      txHashLabel: 'هش تراکنش (TxID)',
+      txHashPlaceholder: '0x...',
+      submitTxCta: 'ثبت هش تراکنش',
+      txSubmitting: 'در حال ثبت TxID...',
+      txSuccessDryRun: 'تراکنش در حالت DRY_RUN با موفقیت بررسی و ثبت شد.',
+      txSuccessLive: 'هش تراکنش با موفقیت در صف تأیید آن‌چین Polygon قرار گرفت.',
+      authRequiredCheckout: 'برای ثبت سفارش واقعی، مینی‌اپ را از ربات @EDGE_LicenceBot باز کنید.',
+      noOrderYet: 'ابتدا یکی از پلن‌ها را انتخاب کنید.',
     },
     devices: {
       title: 'دستگاه‌های متصل',
@@ -251,6 +477,37 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
       emptyDescription:
         'پس از اتصال اپلیکیشن EDGE به حساب تلگرام خود، دستگاه‌های فعال شما در این بخش نمایش داده می‌شوند.',
       connectCta: 'اتصال اپلیکیشن EDGE',
+      slotsUsedLabel: 'ظرفیت استفاده‌شده',
+      activeStatus: 'فعال',
+      inactiveStatus: 'غیرفعال',
+      lastSeenLabel: 'آخرین اتصال',
+      androidLabel: 'اندروید',
+      appVersionLabel: 'نسخه اپ',
+      currentDeviceNote: 'تشخیص دقیق دستگاه فعلی تنها داخل اپلیکیشن اندروید EDGE انجام می‌شود.',
+      unlinkCta: 'لغو اتصال دستگاه',
+      unlinkConfirmTitle: 'لغو اتصال این دستگاه؟',
+      unlinkConfirmDescription:
+        'دسترسی این نصب اندروید بلافاصله لغو می‌شود و یک ظرفیت دستگاه آزاد خواهد شد.',
+      unlinkSuccess: 'اتصال دستگاه با موفقیت لغو شد.',
+      pairNotice: 'فعال‌سازی اتصال خودکار از طریق اپلیکیشن اندروید در فاز اختصاصی اتصال انجام می‌شود.',
+    },
+    notifications: {
+      title: 'مرکز اعلان‌ها',
+      subtitle: 'اطلاعیه‌های رسمی اشتراک، پرداخت، دستگاه‌ها و تیکت‌های پشتیبانی.',
+      allTab: 'همه',
+      subscriptionTab: 'اشتراک',
+      paymentTab: 'پرداخت',
+      deviceTab: 'دستگاه',
+      supportTab: 'پشتیبانی',
+      systemTab: 'سیستم',
+      unreadBadge: 'جدید',
+      markReadLocal: 'علامت‌گذاری به‌عنوان خوانده‌شده',
+      markAllReadLocal: 'خوانده‌شدن همه در این دستگاه',
+      localReadNotice:
+        'وضعیت خوانده‌شدن موقتاً روی این دستگاه ذخیره می‌شود؛ همگام‌سازی سرور در حال توسعه است.',
+      emptyTitle: 'اعلانی ثبت نشده است',
+      emptyDescription: 'رویدادهای واقعی حساب، پرداخت‌ها و پاسخ‌های پشتیبانی اینجا ظاهر می‌شوند.',
+      openAction: 'مشاهده بخش مرتبط',
     },
     support: {
       title: 'پشتیبانی',
@@ -259,6 +516,45 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
       emptyDescription:
         'در صورت نیاز به راهنمایی درباره اتصال اپلیکیشن، اشتراک یا لایسنس، می‌توانید درخواست جدید ثبت کنید.',
       newRequestCta: 'ثبت درخواست جدید',
+      myTicketsTitle: 'درخواست‌های من',
+      categoryLabel: 'دسته‌بندی',
+      categoryNote: 'عنوان دسته‌بندی همراه موضوع تیکت برای تیم پشتیبانی ثبت می‌شود.',
+      categories: {
+        subscription: 'اشتراک و لایسنس',
+        payment: 'پرداخت و TxID',
+        devices: 'دستگاه و اتصال',
+        technical: 'مشکل فنی',
+        other: 'سایر موارد',
+      },
+      priorityLabel: 'اولویت',
+      priorities: {
+        low: 'کم',
+        normal: 'معمولی',
+        high: 'بالا',
+        urgent: 'فوری',
+      },
+      subjectLabel: 'موضوع درخواست',
+      subjectPlaceholder: 'مثلاً: تأیید پرداخت یا راهنمای انتقال دستگاه',
+      messageLabel: 'توضیحات کامل',
+      messagePlaceholder: 'جزئیات کامل درخواست خود را بنویسید...',
+      relatedOrderLabel: 'سفارش مرتبط (اختیاری)',
+      noOrderOption: 'بدون انتخاب سفارش',
+      attachmentsLabel: 'پیوست فایل',
+      attachmentsUnavailable: 'ارسال فایل پیوست نیازمند تکمیل سرویس ذخیره‌سازی بک‌اند است.',
+      submitCta: 'ارسال درخواست پشتیبانی',
+      submitting: 'در حال ثبت درخواست...',
+      submitSuccess: 'درخواست پشتیبانی شما با کد پیگیری ثبت شد.',
+      statuses: {
+        open: 'باز',
+        in_progress: 'در حال بررسی',
+        resolved: 'پاسخ‌داده‌شده',
+        closed: 'بسته',
+      },
+      initialMessageHeading: 'پیام شما',
+      adminReplyHeading: 'پاسخ تیم پشتیبانی EDGE',
+      awaitingReplyText: 'در انتظار پاسخ تیم پشتیبانی.',
+      followUpUnavailable: 'ارسال پاسخ پیگیری و بازگشایی مجدد نیازمند اندپوینت بک‌اند است.',
+      authRequiredText: 'برای ثبت یا مشاهده تیکت‌ها از طریق @EDGE_LicenceBot وارد شوید.',
     },
     account: {
       title: 'حساب و تنظیمات',
@@ -266,6 +562,7 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
       telegramIdLabel: 'شناسه تلگرام',
       usernameLabel: 'نام کاربری',
       statusLabel: 'وضعیت نشست',
+      languageCodeLabel: 'زبان تلگرام',
       connectionTitle: 'اتصال اپلیکیشن EDGE',
       connectionNotLinked: 'هیچ نصب اندروید متصل نشده است',
       connectionHint:
@@ -285,11 +582,45 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
         'در هر زمان می‌توانید دوباره از داخل ربات @EDGE_LicenceBot وارد حساب خود شوید.',
       browserCloseUnsupported:
         'بستن خودکار تنها در محیط مینی‌اپ تلگرام پشتیبانی می‌شود.',
+      settingsButtonLabel: 'تنظیمات',
+      settingsTitle: 'تنظیمات و اطلاعات برنامه',
+      themeTitle: 'تم نمایش',
+      themeSubtitle: 'انتخاب بین ظاهر Obsidian Glass تیره، روشن یا همگام با سیستم.',
+      themes: {
+        dark: 'تیره',
+        light: 'روشن',
+        system: 'سیستم',
+      },
+      legalTitle: 'اطلاعات و قوانین',
+      termsTitle: 'قوانین و شرایط استفاده',
+      termsBody:
+        'تمام لایسنس‌های EDGE با امضای رمزنگاری RSA-2048 صادر می‌شوند و صرفاً برای تعداد دستگاه مجاز هر پلن معتبر هستند.',
+      privacyTitle: 'حریم خصوصی',
+      privacyBody:
+        'هویت تلگرام شما فقط با امضای رمزنگاری تلگرام تأیید می‌شود. هیچ کلید خصوصی یا اطلاعات حساسی روی دستگاه دیگران ذخیره نمی‌شود.',
+      aboutTitle: 'درباره AMIRBTC',
+      aboutBody:
+        'EDGE LICENSE CENTER پلتفرم رسمی مدیریت حساب، اشتراک و لایسنس مجموعه AMIRBTC است.',
+      contactTitle: 'ارتباط رسمی',
+      contactBody: 'ربات رسمی پشتیبانی و صدور لایسنس: @EDGE_LicenceBot',
+      appVersionLabel: 'نسخه رابط کاربری',
+      appVersionValue: '1.8.3.6 Obsidian',
+    },
+    orders: {
+      title: 'سفارش‌ها و پرداخت‌ها',
+      subtitle: 'سوابق کامل سفارش‌های USDC و وضعیت تأیید آن‌چین.',
+      searchPlaceholder: 'جستجو با کد سفارش یا TxID...',
+      ordersHeading: 'سفارش‌های من',
+      paymentsHeading: 'تراکنش‌های ثبت‌شده',
+      emptyOrders: 'هنوز سفارشی ثبت نشده است.',
+      emptyPayments: 'هنوز تراکنشی ثبت نشده است.',
+      submitTxAction: 'ثبت / بررسی TxID',
+      txCountLabel: 'تراکنش',
     },
     secondaryShells: {
       ordersTitle: 'سفارش‌ها و پرداخت‌ها',
       ordersDescription:
-        'فهرست سفارش‌ها، وضعیت تأیید پرداخت و رسیدهای رسمی شما پس از تکمیل فاز تجاری در اینجا نمایش داده می‌شود.',
+        'فهرست سفارش‌ها، وضعیت تأیید پرداخت و رسیدهای رسمی شما در این بخش نمایش داده می‌شود.',
       pairingTitle: 'اتصال اپلیکیشن EDGE Android',
       pairingDescription:
         'زیرساخت ناوبری و فضای نام امن اتصال حساب آماده است. منطق کد یک‌بارمصرف و تأیید سمت سرور در فاز اختصاصی اتصال پیاده‌سازی می‌شود.',
@@ -328,6 +659,13 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
       support: 'Support',
       account: 'Account',
     },
+    navTabs: {
+      home: 'Home',
+      subscription: 'Plans',
+      devices: 'Devices',
+      support: 'Support',
+      account: 'Account',
+    },
     routes: {
       orders: 'Orders & Payments',
       checkout: 'Checkout',
@@ -337,6 +675,7 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
       trialHandoff: 'Trial Activation',
       accountPairing: 'Connect EDGE App',
       notifications: 'Notifications',
+      settings: 'Settings',
       owner: 'Owner Console',
     },
     common: {
@@ -363,6 +702,9 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
       authenticatedStatus: 'Telegram Account Active',
       unauthenticatedStatus: 'Telegram Sign-In Required',
       phasePreparedBadge: 'Ready for next phase',
+      copy: 'Copy',
+      copied: 'Copied',
+      versionLabel: 'App Version',
     },
     home: {
       guestTitle: 'Welcome to EDGE License Center',
@@ -385,13 +727,33 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
       actionContactSupport: 'Contact Support',
       recentActivityTitle: 'Recent Activity',
       recentActivityEmpty: 'No recent account activity yet.',
+      proBadge: 'PRO',
+      freeBadge: 'FREE',
+      telegramPremiumLabel: 'Telegram Premium',
+      connectedBannerTitle: 'EDGE App Connected',
+      unlinkedBannerTitle: 'EDGE App Not Connected',
+      unlinkedBannerBody: 'Link your Android installation to keep license entitlements in sync.',
+      activeSubLabel: 'Active Plan',
+      pendingSubLabel: 'Awaiting Payment Verification',
+      expiredSubLabel: 'Subscription Expired',
+      freeSubLabel: 'Free Account',
+      expiresLabel: 'Expires',
+      remainingDaysUnit: 'days left',
+      deviceQuotaLabel: 'Device Allowance',
+      lastConnectionLabel: 'Last Connection',
+      noDevicesBound: 'No bound devices',
+      notificationsLabel: 'Notification Center',
+      unreadLabel: 'unread',
+      renewCta: 'Renew Plan',
+      upgradeCta: 'Upgrade to PRO',
+      completeOrderCta: 'Complete Payment',
     },
     subscription: {
       title: 'Subscription & Plans',
       subtitle: 'Official full-access plans for EDGE by AMIRBTC.',
       emptyTitle: 'No active subscription',
       emptyDescription:
-        'Plan selection and order checkout will connect in the commercial phase. Official pricing below is loaded directly from the authoritative catalog.',
+        'Choose an official plan below to create a verified Polygon PoS USDC order.',
       plansPreviewTitle: 'Official Plans',
       plansPreviewHint: 'Settled securely via Polygon PoS Native USDC',
       viewOrdersCta: 'View Orders & Payments',
@@ -400,6 +762,38 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
       deviceSingular: 'Android device',
       devicePlural: 'Android devices',
       savePrefix: 'Save',
+      recommendedBadge: 'Recommended',
+      bestValueBadge: 'Best Value',
+      popularBadge: 'Popular',
+      starterBadge: 'Starter',
+      prevPlanLabel: 'Previous plan',
+      nextPlanLabel: 'Next plan',
+      carouselHint: 'Swipe cards horizontally or use arrows to compare plans',
+      purchaseCta: 'Select & Purchase',
+      renewCta: 'Renew Plan',
+      activePlanBanner: 'Your PRO subscription is active',
+      pendingOrderBanner: 'You have an open order awaiting TxID submission or verification',
+      expiredPlanBanner: 'Your previous subscription has expired — renew below',
+      featureRsa: 'Offline RSA-2048 signed license validation',
+      featurePolygon: 'Polygon PoS Native USDC settlement',
+      featureSupport: 'Direct Mini App support center',
+      senderWalletLabel: 'Your Polygon PoS Sender Wallet (optional in DRY_RUN)',
+      senderWalletPlaceholder: '0x... (42-character address)',
+      senderWalletError: 'Polygon sender wallet must be a valid 42-character address starting with 0x.',
+      walletHintOptional: 'Optional in DRY_RUN; recommended for anti-front-running order binding.',
+      walletHintRequired: 'Mandatory in LIVE settlement mode.',
+      checkoutTitle: 'Order Checkout',
+      exactPayableLabel: 'Exact Payable Amount',
+      destinationWalletLabel: 'AMIRBTC Destination Wallet',
+      usdcContractLabel: 'Native USDC Contract (Polygon)',
+      txHashLabel: 'Transaction Hash (TxID)',
+      txHashPlaceholder: '0x...',
+      submitTxCta: 'Submit TxID',
+      txSubmitting: 'Submitting TxID...',
+      txSuccessDryRun: 'TxID validated and recorded in DRY_RUN mode.',
+      txSuccessLive: 'Transaction hash queued for Polygon PoS on-chain verification.',
+      authRequiredCheckout: 'Open this Mini App inside @EDGE_LicenceBot to create a verified order.',
+      noOrderYet: 'Select a plan first to create an order.',
     },
     devices: {
       title: 'Connected Devices',
@@ -408,6 +802,37 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
       emptyDescription:
         'Once you connect your EDGE Android app to this Telegram account, your linked devices will appear here.',
       connectCta: 'Connect EDGE App',
+      slotsUsedLabel: 'Slots Used',
+      activeStatus: 'Active',
+      inactiveStatus: 'Inactive',
+      lastSeenLabel: 'Last Connection',
+      androidLabel: 'Android',
+      appVersionLabel: 'App',
+      currentDeviceNote: 'Current-device match is verified inside the EDGE Android app only.',
+      unlinkCta: 'Unlink Device',
+      unlinkConfirmTitle: 'Unlink this device?',
+      unlinkConfirmDescription:
+        'Access for this EDGE Android installation will be revoked immediately, freeing one slot.',
+      unlinkSuccess: 'Device unlinked successfully.',
+      pairNotice: 'Automatic Android one-time code pairing will be connected in the dedicated pairing phase.',
+    },
+    notifications: {
+      title: 'Notification Center',
+      subtitle: 'Official notices for subscriptions, payments, devices, and support.',
+      allTab: 'All',
+      subscriptionTab: 'Subscription',
+      paymentTab: 'Payments',
+      deviceTab: 'Devices',
+      supportTab: 'Support',
+      systemTab: 'System',
+      unreadBadge: 'New',
+      markReadLocal: 'Mark read',
+      markAllReadLocal: 'Mark all read on this device',
+      localReadNotice:
+        'Read markers are currently stored locally on this device until backend read-receipt sync is added.',
+      emptyTitle: 'No notifications yet',
+      emptyDescription: 'Real billing, license, device, and support updates will appear here.',
+      openAction: 'Open related view',
     },
     support: {
       title: 'Support',
@@ -416,6 +841,45 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
       emptyDescription:
         'Need help with app pairing, billing, or licenses? You can open a new support request anytime.',
       newRequestCta: 'Create Support Request',
+      myTicketsTitle: 'Your Support Tickets',
+      categoryLabel: 'Category',
+      categoryNote: 'Selected category is tagged in the ticket subject for the support team.',
+      categories: {
+        subscription: 'Subscription & License',
+        payment: 'Payment & TxID',
+        devices: 'Devices & Pairing',
+        technical: 'Technical Issue',
+        other: 'Other',
+      },
+      priorityLabel: 'Priority',
+      priorities: {
+        low: 'Low',
+        normal: 'Normal',
+        high: 'High',
+        urgent: 'Urgent',
+      },
+      subjectLabel: 'Subject',
+      subjectPlaceholder: 'e.g., Payment verification or device slot question',
+      messageLabel: 'Description',
+      messagePlaceholder: 'Describe your question or issue clearly...',
+      relatedOrderLabel: 'Related Order (optional)',
+      noOrderOption: 'No order selected',
+      attachmentsLabel: 'Attachments',
+      attachmentsUnavailable: 'File attachments require backend upload storage support.',
+      submitCta: 'Submit Support Ticket',
+      submitting: 'Submitting ticket...',
+      submitSuccess: 'Support ticket created successfully.',
+      statuses: {
+        open: 'Open',
+        in_progress: 'In Progress',
+        resolved: 'Answered',
+        closed: 'Closed',
+      },
+      initialMessageHeading: 'Your Request',
+      adminReplyHeading: 'EDGE Support Reply',
+      awaitingReplyText: 'Awaiting response from support team.',
+      followUpUnavailable: 'Follow-up replies and reopening require dedicated backend endpoints.',
+      authRequiredText: 'Open inside @EDGE_LicenceBot to submit or view support tickets.',
     },
     account: {
       title: 'Account & Settings',
@@ -423,6 +887,7 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
       telegramIdLabel: 'Telegram ID',
       usernameLabel: 'Username',
       statusLabel: 'Session Status',
+      languageCodeLabel: 'Telegram Language',
       connectionTitle: 'EDGE App Connection',
       connectionNotLinked: 'No Android installation linked',
       connectionHint:
@@ -442,11 +907,45 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
         'You can return to your account anytime from @EDGE_LicenceBot in Telegram.',
       browserCloseUnsupported:
         'Closing automatically is only available inside the Telegram Mini App container.',
+      settingsButtonLabel: 'Settings',
+      settingsTitle: 'Settings & App Info',
+      themeTitle: 'Appearance Theme',
+      themeSubtitle: 'Switch smoothly between Obsidian Glass Dark, Light, or System preference.',
+      themes: {
+        dark: 'Dark',
+        light: 'Light',
+        system: 'System',
+      },
+      legalTitle: 'Information & Policies',
+      termsTitle: 'Terms & Conditions',
+      termsBody:
+        'All EDGE licenses are cryptographically signed with RSA-2048 and remain valid strictly up to the bound device allowance of the purchased plan.',
+      privacyTitle: 'Privacy Policy',
+      privacyBody:
+        'Your Telegram identity is verified solely via signed Telegram initData. No RSA private keys or unnecessary personal fields are exposed or stored on unauthorized devices.',
+      aboutTitle: 'About AMIRBTC',
+      aboutBody:
+        'EDGE LICENSE CENTER is the official account, subscription, device, and support platform for EDGE by AMIRBTC.',
+      contactTitle: 'Official Contact',
+      contactBody: 'Official Telegram support and license bot: @EDGE_LicenceBot',
+      appVersionLabel: 'App Version',
+      appVersionValue: '1.8.3.6 Obsidian',
+    },
+    orders: {
+      title: 'Orders & Payments',
+      subtitle: 'Complete Polygon USDC order records and transaction verification status.',
+      searchPlaceholder: 'Search by order code or TxID...',
+      ordersHeading: 'Orders',
+      paymentsHeading: 'Submitted Payments',
+      emptyOrders: 'No orders created yet.',
+      emptyPayments: 'No payments submitted yet.',
+      submitTxAction: 'Submit / View TxID',
+      txCountLabel: 'Payments',
     },
     secondaryShells: {
       ordersTitle: 'Orders & Payments',
       ordersDescription:
-        'Your order history, payment confirmation progress, and official receipts will appear here in the commercial phase.',
+        'Your order history, payment confirmation progress, and official receipts are shown here.',
       pairingTitle: 'Connect EDGE Android App',
       pairingDescription:
         'Navigation and isolated pairing namespaces are prepared. One-time code generation and atomic server claim will be implemented in the pairing phase.',
@@ -457,7 +956,7 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
       trialTokenDetected: 'Trial handoff token detected',
       notificationsTitle: 'Notifications',
       notificationsDescription:
-        'Subscription, payment, and security notices for your account will appear here.',
+        'Subscription, payment, and security notices for your account appear here.',
       ownerTitle: 'Owner Console',
       ownerUnauthorizedTitle: 'Restricted to Authorized Owner',
       ownerUnauthorizedDescription:

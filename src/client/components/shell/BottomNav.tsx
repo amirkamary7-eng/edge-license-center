@@ -23,16 +23,18 @@ const TAB_ICONS: Record<PrimaryTab, typeof Home> = {
 };
 
 /**
- * Fixed 5-item mobile-first bottom navigation bar.
- * Respects Telegram safe-area bottom insets and expands cleanly on desktop viewports.
+ * Floating Obsidian Glass 5-item bottom navigation dock.
+ * - Rounded translucent capsule (`backdrop-blur-md`) hovering cleanly above bottom safe area.
+ * - Respects Telegram safe-area bottom insets and maintains >=48px ergonomic targets.
  */
 export function BottomNav({ activeTab, onSelectTab, labels }: BottomNavProps) {
   return (
     <nav
       aria-label="Primary navigation"
-      className="fixed bottom-0 inset-x-0 z-40 bg-[#080E18]/94 backdrop-blur-md border-t border-white/[0.08] edge-safe-bottom-bar"
+      data-testid="floating-glass-bottom-nav"
+      className="fixed bottom-0 inset-x-0 z-40 pointer-events-none px-3 pb-2.5 edge-safe-bottom-bar"
     >
-      <div className="w-full max-w-[1040px] mx-auto px-1 sm:px-4 grid grid-cols-5 h-[60px] items-center">
+      <div className="pointer-events-auto w-full max-w-[540px] mx-auto rounded-2xl edge-glass-dock backdrop-blur-md grid grid-cols-5 h-[62px] px-1 items-center">
         {PRIMARY_TABS.map((tab) => {
           const Icon = TAB_ICONS[tab];
           const isActive = activeTab === tab;
@@ -43,25 +45,25 @@ export function BottomNav({ activeTab, onSelectTab, labels }: BottomNavProps) {
               onClick={() => onSelectTab(tab)}
               aria-current={isActive ? 'page' : undefined}
               data-tab={tab}
-              className={`relative min-h-[48px] w-full flex flex-col items-center justify-center gap-1 rounded-xl transition-colors duration-150 select-none ${
+              className={`relative min-h-[48px] w-full flex flex-col items-center justify-center gap-1 px-0.5 rounded-xl transition-[color,background-color,transform] duration-150 active:scale-[0.96] select-none ${
                 isActive
-                  ? 'text-[#D4AF37]'
-                  : 'text-[#9AA6BA] hover:text-[#F3F5F8]'
+                  ? 'text-[var(--edge-gold)] bg-[#D4AF37]/10'
+                  : 'text-[var(--edge-text-secondary)] hover:text-[var(--edge-text-primary)]'
               }`}
             >
-              {/* Subtle top active bar (no pill clutter or pulsing dots) */}
+              {/* Subtle top active accent bar */}
               <span
                 aria-hidden="true"
-                className={`absolute top-0 h-[2px] w-7 rounded-full transition-opacity duration-150 ${
-                  isActive ? 'bg-[#D4AF37] opacity-100' : 'opacity-0'
+                className={`absolute top-1 h-[2px] w-6 rounded-full transition-opacity duration-150 ${
+                  isActive ? 'bg-[var(--edge-gold-solid)] opacity-100' : 'opacity-0'
                 }`}
               />
               <Icon
-                className="w-[20px] h-[20px] shrink-0"
-                strokeWidth={isActive ? 2.15 : 1.75}
+                className="w-[19px] h-[19px] shrink-0"
+                strokeWidth={isActive ? 2.2 : 1.75}
                 aria-hidden="true"
               />
-              <span className="text-[11px] font-medium leading-none whitespace-nowrap truncate max-w-full px-1">
+              <span className="text-[11px] font-medium leading-none whitespace-nowrap max-w-full">
                 {labels[tab]}
               </span>
             </button>

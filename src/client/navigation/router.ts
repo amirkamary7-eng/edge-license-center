@@ -28,6 +28,7 @@ export type SecondaryRoute =
   | { id: 'trial_handoff'; token?: string }
   | { id: 'account_pairing'; token?: string }
   | { id: 'notifications' }
+  | { id: 'settings' }
   | { id: 'owner' };
 
 export type DeepLinkIntent =

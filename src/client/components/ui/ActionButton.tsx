@@ -15,15 +15,15 @@ export interface ActionButtonProps extends ButtonHTMLAttributes<HTMLButtonElemen
 
 const VARIANT_STYLES: Record<ActionButtonVariant, string> = {
   primary:
-    'bg-[#D4AF37] text-[#03060B] hover:bg-[#F0D27A] border border-transparent font-semibold',
+    'bg-[var(--edge-gold-solid)] text-[var(--edge-gold-on-solid)] hover:brightness-105 border border-transparent font-semibold',
   secondary:
-    'bg-[#121C2B] text-[#F3F5F8] hover:bg-[#182538] border border-white/[0.1] font-medium',
+    'bg-[var(--edge-surface-elevated)] text-[var(--edge-text-primary)] hover:brightness-110 border border-[var(--edge-border-strong)] font-medium',
   turquoise:
-    'bg-[#20B2AA]/15 text-[#55D6C8] hover:bg-[#20B2AA]/25 border border-[#20B2AA]/35 font-medium',
+    'bg-[#20B2AA]/15 text-[var(--edge-turquoise-light)] hover:bg-[#20B2AA]/25 border border-[var(--edge-border-turquoise)] font-medium',
   danger:
-    'bg-[#EF4444]/12 text-[#FCA5A5] hover:bg-[#EF4444]/20 border border-[#EF4444]/35 font-medium',
+    'bg-[#EF4444]/12 text-[var(--edge-danger-text)] hover:bg-[#EF4444]/20 border border-[#EF4444]/35 font-medium',
   ghost:
-    'bg-transparent text-[#9AA6BA] hover:text-[#F3F5F8] hover:bg-white/[0.04] border border-transparent font-medium',
+    'bg-transparent text-[var(--edge-text-secondary)] hover:text-[var(--edge-text-primary)] hover:bg-[var(--edge-surface-2)] border border-transparent font-medium',
 };
 
 const SIZE_STYLES: Record<ActionButtonSize, string> = {
@@ -57,7 +57,7 @@ export function ActionButton({
       aria-busy={loading || undefined}
       className={[
         'inline-flex items-center justify-center gap-2 whitespace-nowrap select-none',
-        'transition-[background-color,border-color,color,transform,opacity] duration-150',
+        'transition-[background-color,border-color,color,transform,opacity,filter] duration-150',
         'active:scale-[0.98] disabled:opacity-50 disabled:pointer-events-none',
         VARIANT_STYLES[variant],
         SIZE_STYLES[size],

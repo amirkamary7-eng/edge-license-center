@@ -1,36 +1,42 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
   :root {
-    /* EDGE Obsidian & Champagne Gold Design Tokens (Phase 1.8.2 / 1.8.3) */
-    --edge-bg-canvas: #03060b;
-    --edge-surface-1: #080e18;
-    --edge-surface-2: #0d1522;
-    --edge-surface-elevated: #121c2b;
-    --edge-border-subtle: rgba(255, 255, 255, 0.08);
-    --edge-border-strong: rgba(255, 255, 255, 0.14);
-    --edge-border-gold: rgba(212, 175, 55, 0.3);
-    --edge-border-turquoise: rgba(32, 178, 170, 0.3);
+    /* Light Theme — Pearl Slate & Accessible Champagne Gold (AMIRBTC) */
+    --edge-bg-canvas: #f5f7fb;
+    --edge-surface-1: #ffffff;
+    --edge-surface-2: #eef2f8;
+    --edge-surface-elevated: #e5ebf4;
+    --edge-surface-glass: rgba(255, 255, 255, 0.84);
+    --edge-surface-dock: rgba(255, 255, 255, 0.88);
+    --edge-border-subtle: rgba(15, 23, 42, 0.09);
+    --edge-border-strong: rgba(15, 23, 42, 0.16);
+    --edge-border-gold: rgba(168, 128, 22, 0.34);
+    --edge-border-turquoise: rgba(15, 138, 131, 0.34);
 
-    --edge-gold: #d4af37;
-    --edge-gold-light: #f0d27a;
-    --edge-turquoise: #20b2aa;
-    --edge-turquoise-light: #55d6c8;
+    --edge-gold: #9a7411;
+    --edge-gold-light: #7c5c09;
+    --edge-gold-solid: #d4af37;
+    --edge-gold-on-solid: #03060b;
+    --edge-turquoise: #0e8a83;
+    --edge-turquoise-light: #0b6f6a;
 
-    --edge-text-primary: #f3f5f8;
-    --edge-text-secondary: #9aa6ba;
+    --edge-text-primary: #0f172a;
+    --edge-text-secondary: #475569;
     --edge-text-muted: #64748b;
 
-    --edge-warning: #eab308;
-    --edge-danger: #ef4444;
+    --edge-warning: #b45309;
+    --edge-danger: #dc2626;
+    --edge-danger-text: #b91c1c;
 
     /* Legacy token aliases preserved for existing components (e.g., AdminView) */
     --bg-canvas: var(--edge-bg-canvas);
     --bg-surface: var(--edge-surface-1);
     --bg-elevated: var(--edge-surface-elevated);
-    --border-hairline: #172336;
-    --accent-gold: var(--edge-gold);
-    --accent-gold-hover: var(--edge-gold-light);
+    --border-hairline: #d5dce7;
+    --accent-gold: var(--edge-gold-solid);
+    --accent-gold-hover: #f0d27a;
     --accent-turquoise: var(--edge-turquoise);
     --text-primary: var(--edge-text-primary);
     --text-secondary: var(--edge-text-secondary);
@@ -55,12 +61,43 @@
       env(safe-area-inset-right, 0px),
       var(--tg-safe-area-inset-right, 0px)
     );
-    --edge-bottom-nav-height: 60px;
+    --edge-bottom-nav-height: 70px;
 
     /* Motion tokens (compositor-only, low-end Android friendly) */
     --edge-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
     --edge-duration-fast: 140ms;
     --edge-duration-normal: 180ms;
+  }
+
+  :root.dark {
+    /* EDGE Obsidian Glass Design Tokens — Canonical Dark Theme */
+    --edge-bg-canvas: #03060b;
+    --edge-surface-1: #080e18;
+    --edge-surface-2: #0d1522;
+    --edge-surface-elevated: #121c2b;
+    --edge-surface-glass: rgba(8, 14, 24, 0.84);
+    --edge-surface-dock: rgba(13, 21, 34, 0.84);
+    --edge-border-subtle: rgba(255, 255, 255, 0.08);
+    --edge-border-strong: rgba(255, 255, 255, 0.14);
+    --edge-border-gold: rgba(212, 175, 55, 0.32);
+    --edge-border-turquoise: rgba(32, 178, 170, 0.32);
+
+    --edge-gold: #d4af37;
+    --edge-gold-light: #f0d27a;
+    --edge-gold-solid: #d4af37;
+    --edge-gold-on-solid: #03060b;
+    --edge-turquoise: #20b2aa;
+    --edge-turquoise-light: #55d6c8;
+
+    --edge-text-primary: #f3f5f8;
+    --edge-text-secondary: #9aa6ba;
+    --edge-text-muted: #64748b;
+
+    --edge-warning: #eab308;
+    --edge-danger: #ef4444;
+    --edge-danger-text: #fca5a5;
+
+    --border-hairline: #172336;
   }
 
   html {
@@ -94,7 +131,7 @@
   input:focus-visible,
   textarea:focus-visible,
   select:focus-visible {
-    outline: 2px solid var(--edge-gold);
+    outline: 2px solid var(--edge-gold-solid);
     outline-offset: 2px;
   }
 }
@@ -118,12 +155,48 @@
 }
 
 .edge-main-clearance {
-  padding-bottom: calc(var(--edge-bottom-nav-height) + var(--edge-safe-bottom) + 24px);
+  padding-bottom: calc(var(--edge-bottom-nav-height) + var(--edge-safe-bottom) + 28px);
 }
 
-/* Restrained Obsidian -> Deep Navy hero surface gradient */
+/* Semantic Obsidian Glass Surfaces (Light + Dark reactive) */
+.edge-glass-header {
+  background-color: var(--edge-surface-glass);
+  border-bottom: 1px solid var(--edge-border-subtle);
+}
+
+.edge-glass-dock {
+  background-color: var(--edge-surface-dock);
+  border: 1px solid var(--edge-border-strong);
+  box-shadow: 0 12px 32px -12px rgba(2, 6, 14, 0.35);
+}
+
+:root.dark .edge-glass-dock {
+  box-shadow: 0 14px 36px -10px rgba(0, 0, 0, 0.72);
+}
+
 .edge-hero-surface {
+  background: linear-gradient(155deg, #ffffff 0%, #f1f5fb 62%, #eaeff8 100%);
+}
+
+:root.dark .edge-hero-surface {
   background: linear-gradient(160deg, #0d1522 0%, #080e18 62%, #050a12 100%);
+}
+
+.edge-plan-card-gradient-gold {
+  background: linear-gradient(145deg, rgba(212, 175, 55, 0.14) 0%, var(--edge-surface-1) 58%, var(--edge-surface-2) 100%);
+}
+
+.edge-plan-card-gradient-turquoise {
+  background: linear-gradient(145deg, rgba(32, 178, 170, 0.14) 0%, var(--edge-surface-1) 58%, var(--edge-surface-2) 100%);
+}
+
+.edge-no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.edge-no-scrollbar::-webkit-scrollbar {
+  display: none;
 }
 
 /* Lightweight compositor-only transitions */

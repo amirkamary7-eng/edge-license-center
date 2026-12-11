@@ -8,7 +8,7 @@ export type StateBlockKind = 'empty' | 'error' | 'offline' | 'unauthorized';
 export interface StateBlockProps {
   kind: StateBlockKind;
   title: string;
-  description: string;
+  description: ReactNode;
   actionLabel?: string;
   onAction?: () => void;
   actionVariant?: ActionButtonVariant;
@@ -24,23 +24,23 @@ const KIND_META: Record<
 > = {
   empty: {
     Icon: Inbox,
-    iconColor: 'text-[#9AA6BA]',
-    ringBg: 'bg-white/[0.04] border-white/[0.08]',
+    iconColor: 'text-[var(--edge-text-secondary)]',
+    ringBg: 'bg-[var(--edge-surface-2)] border-[var(--edge-border-subtle)]',
   },
   error: {
     Icon: AlertTriangle,
-    iconColor: 'text-[#F87171]',
+    iconColor: 'text-[var(--edge-danger-text)]',
     ringBg: 'bg-[#EF4444]/10 border-[#EF4444]/25',
   },
   offline: {
     Icon: WifiOff,
-    iconColor: 'text-[#EAB308]',
+    iconColor: 'text-[var(--edge-warning)]',
     ringBg: 'bg-[#EAB308]/10 border-[#EAB308]/25',
   },
   unauthorized: {
     Icon: Lock,
-    iconColor: 'text-[#F0D27A]',
-    ringBg: 'bg-[#D4AF37]/10 border-[#D4AF37]/25',
+    iconColor: 'text-[var(--edge-gold)]',
+    ringBg: 'bg-[#D4AF37]/10 border-[var(--edge-border-gold)]',
   },
 };
 
@@ -77,8 +77,12 @@ export function StateBlock({
         </div>
 
         <div className="space-y-1.5">
-          <h2 className="text-base font-semibold text-[#F3F5F8] text-balance">{title}</h2>
-          <p className="text-sm text-[#9AA6BA] leading-relaxed">{description}</p>
+          <h2 className="text-base font-semibold text-[var(--edge-text-primary)] text-balance">
+            {title}
+          </h2>
+          <p className="text-sm text-[var(--edge-text-secondary)] leading-relaxed">
+            {description}
+          </p>
         </div>
 
         {actionLabel && onAction ? (

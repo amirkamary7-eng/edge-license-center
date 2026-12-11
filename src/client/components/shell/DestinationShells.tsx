@@ -13,7 +13,14 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import { FIXED_PLANS, TELEGRAM_BOT_HANDLE } from '../../../shared/constants';
-import type { AuthSessionResponse } from '../../../shared/types';
+import type {
+  AuthSessionResponse,
+  NotificationRecord,
+  OrderRecord,
+  PaymentRecord,
+  SupportTicketRecord,
+} from '../../../shared/types';
+import type { PublicConfigResponse } from '../../api';
 import { getShellDictionary } from '../../i18n/dictionaries';
 import {
   formatLocalizedNumber,
@@ -25,7 +32,12 @@ import {
   closeTelegramMiniApp,
   type TelegramRuntimeSnapshot,
 } from '../../telegram/webAppBridge';
+import type { ThemeMode } from '../../theme/theme';
 import { AdminView } from '../AdminView';
+import { NotificationsView } from '../NotificationsView';
+import { OrdersHistoryView } from '../OrdersHistoryView';
+import { SettingsView } from '../SettingsView';
+import { SupportCenterView } from '../SupportCenterView';
 import {
   ActionButton,
   ConfirmDialog,
@@ -554,17 +566,48 @@ export function AccountShellView({
 
 /**
  * Secondary Route Shells (BackButton-driven).
- * Preserves existing AdminView + ServerlessProvisioningCard inside isolated `owner` route.
+ * Preserves existing AdminView + ServerlessProvisioningCard inside isolated `owner` route
+ * and wires live Orders, Notifications, Support, and Settings views when data props are supplied.
  */
 export function SecondaryRouteShellView({
   route,
   locale,
   session,
+  themeMode = 'dark',
+  config = null,
+  orders = [],
+  payments = [],
+  tickets = [],
+  notifications = [],
+  acknowledgedNotificationIds = [],
+  notificationsError = false,
+  onLocaleChange,
+  onThemeChange,
+  onAcknowledgeNotification,
+  onAcknowledgeAllNotifications,
+  onRefreshData,
+  onSelectTab,
+  onPushRoute,
   onGoBack,
 }: {
   route: SecondaryRoute;
   locale: AppLocale;
   session: AuthSessionResponse | null;
+  themeMode?: ThemeMode;
+  config?: PublicConfigResponse | null;
+  orders?: OrderRecord[];
+  payments?: PaymentRecord[];
+  tickets?: SupportTicketRecord[];
+  notifications?: NotificationRecord[];
+  acknowledgedNotificationIds?: readonly number[];
+  notificationsError?: boolean;
+  onLocaleChange?: (next: AppLocale) => void;
+  onThemeChange?: (next: ThemeMode) => void;
+  onAcknowledgeNotification?: (id: number) => void;
+  onAcknowledgeAllNotifications?: (ids: number[]) => void;
+  onRefreshData?: () => Promise<void>;
+  onSelectTab?: (tab: PrimaryTab) => void;
+  onPushRoute?: (route: SecondaryRoute) => void;
   onGoBack: () => void;
 }) {
   const t = getShellDictionary(locale);
@@ -584,6 +627,17 @@ export function SecondaryRouteShellView({
     return <AdminView locale={locale} adminRole={session.adminRole} />;
   }
 
+  if (route.id === 'settings') {
+    return (
+      <SettingsView
+        locale={locale}
+        themeMode={themeMode}
+        onLocaleChange={onLocaleChange ?? (() => {})}
+        onThemeChange={onThemeChange ?? (() => {})}
+      />
+    );
+  }
+
   if (route.id === 'trial_handoff') {
     return (
       <SurfaceCard variant="accentTurquoise" className="space-y-4">
@@ -596,10 +650,10 @@ export function SecondaryRouteShellView({
           }
         />
         <div className="space-y-1.5">
-          <h2 className="text-lg font-semibold text-[#F3F5F8]">
+          <h2 className="text-lg font-semibold text-[var(--edge-text-primary)]">
             {t.secondaryShells.trialTitle}
           </h2>
-          <p className="text-sm text-[#9AA6BA] leading-relaxed">
+          <p className="text-sm text-[var(--edge-text-secondary)] leading-relaxed">
             {t.secondaryShells.trialDescription}
           </p>
         </div>
@@ -626,10 +680,10 @@ export function SecondaryRouteShellView({
           }
         />
         <div className="space-y-1.5">
-          <h2 className="text-lg font-semibold text-[#F3F5F8]">
+          <h2 className="text-lg font-semibold text-[var(--edge-text-primary)]">
             {t.secondaryShells.pairingTitle}
           </h2>
-          <p className="text-sm text-[#9AA6BA] leading-relaxed">
+          <p className="text-sm text-[var(--edge-text-secondary)] leading-relaxed">
             {t.secondaryShells.pairingDescription}
           </p>
         </div>
@@ -644,32 +698,62 @@ export function SecondaryRouteShellView({
     );
   }
 
-  if (route.id === 'orders') {
+  if (route.id === 'orders' || route.id === 'checkout') {
+    if (!session?.authenticated && orders.length === 0) {
+      return (
+        <StateBlock
+          kind="empty"
+          icon={<ReceiptText className="w-5 h-5 text-[var(--edge-gold)]" />}
+          title={t.secondaryShells.ordersTitle}
+          description={t.secondaryShells.ordersDescription}
+          actionLabel={t.secondaryShells.backToPrevious}
+          onAction={onGoBack}
+        />
+      );
+    }
     return (
-      <StateBlock
-        kind="empty"
-        icon={<ReceiptText className="w-5 h-5 text-[#D4AF37]" />}
-        title={t.secondaryShells.ordersTitle}
-        description={t.secondaryShells.ordersDescription}
-        actionLabel={t.secondaryShells.backToPrevious}
-        onAction={onGoBack}
+      <OrdersHistoryView
+        locale={locale}
+        config={config}
+        orders={orders}
+        payments={payments}
+        initialOrderCode={route.id === 'orders' ? route.orderCode : undefined}
+        onRefreshData={onRefreshData ?? (async () => {})}
       />
     );
   }
 
   if (route.id === 'notifications') {
     return (
-      <StateBlock
-        kind="empty"
-        title={t.secondaryShells.notificationsTitle}
-        description={t.secondaryShells.notificationsDescription}
-        actionLabel={t.secondaryShells.backToPrevious}
-        onAction={onGoBack}
+      <NotificationsView
+        locale={locale}
+        session={session}
+        notifications={notifications}
+        acknowledgedIds={acknowledgedNotificationIds}
+        error={notificationsError}
+        onAcknowledgeOne={onAcknowledgeNotification ?? (() => {})}
+        onAcknowledgeAll={onAcknowledgeAllNotifications ?? (() => {})}
+        onRetry={onRefreshData ? () => void onRefreshData() : undefined}
+        onSelectTab={onSelectTab ?? (() => {})}
+        onPushRoute={onPushRoute ?? (() => {})}
       />
     );
   }
 
-  // Remaining prepared sub-routes (`checkout`, `device_detail`, `ticket_create`, `ticket_detail`)
+  if (route.id === 'ticket_create' || route.id === 'ticket_detail') {
+    return (
+      <SupportCenterView
+        locale={locale}
+        session={session}
+        tickets={tickets}
+        orders={orders}
+        initialMode={route.id === 'ticket_create' ? 'create' : 'detail'}
+        initialTicketCode={route.id === 'ticket_detail' ? route.ticketCode : undefined}
+        onRefreshData={onRefreshData ?? (async () => {})}
+      />
+    );
+  }
+
   return (
     <StateBlock
       kind="empty"
