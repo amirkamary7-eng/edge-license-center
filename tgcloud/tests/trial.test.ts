@@ -16,6 +16,7 @@ import adminProvisionSecrets, {
   ConfiguredBackendOwnerTelegramId,
 } from '../endpoints/adminProvisionSecrets.js';
 import {
+  ATTESTATION_REQUIRED_CHANNEL,
   HANDOFF_HMAC_KEY_BYTE_LENGTH,
   HANDOFF_TOKEN_CHAR_LENGTH,
   TRIAL_DURATION_SECONDS,
@@ -24,9 +25,11 @@ import {
   computeFp160HexFromSpkiBytes,
   issueCompactHandoffToken,
   normalizeSecretKeyBytes,
+  signMembershipAttestationEd25519,
   signTrialReceiptRsa2048,
   validateServerSigningConfig,
   verifyCompactHandoffToken,
+  verifyMembershipAttestationEd25519,
   verifyTrialReceiptRsa2048,
 } from '../lib/trialCrypto.js';
 import {
@@ -59,6 +62,14 @@ let rsaKeyV1PrivatePem = '';
 let rsaKeyV1PublicPem = '';
 let rsaKeyV2PrivatePem = '';
 let rsaKeyV2PublicPem = '';
+
+let attestKeyV1PrivatePem = '';
+let attestKeyV1PublicPem = '';
+let attestKeyV2PrivatePem = '';
+let attestKeyV2PublicPem = '';
+
+const TEST_ATTESTATION_KID_V1 = 'edge-attest-ed25519-v1';
+const TEST_ATTESTATION_KID_V2 = 'edge-attest-ed25519-v2';
 
 function derToPem(derBuffer: ArrayBuffer, label: 'PRIVATE KEY' | 'PUBLIC KEY'): string {
   const bytes = new Uint8Array(derBuffer);
@@ -93,6 +104,57 @@ async function generateRsa2048KeyPairPem(): Promise<{
   };
 }
 
+async function generateEd25519KeyPairPem(): Promise<{
+  privateKeyPem: string;
+  publicKeyPem: string;
+}> {
+  const kp = (await crypto.subtle.generateKey({ name: 'Ed25519' }, true, [
+    'sign',
+    'verify',
+  ])) as CryptoKeyPair;
+  const pkcs8 = await crypto.subtle.exportKey('pkcs8', kp.privateKey);
+  const spki = await crypto.subtle.exportKey('spki', kp.publicKey);
+  return {
+    privateKeyPem: derToPem(pkcs8, 'PRIVATE KEY'),
+    publicKeyPem: derToPem(spki, 'PUBLIC KEY'),
+  };
+}
+
+async function issueValidTestAttestation(
+  telegramId: number | string,
+  opts: {
+    kid?: string;
+    privateKeyPem?: string;
+    iss?: string;
+    aud?: string;
+    purpose?: string;
+    ch?: string;
+    jti?: string;
+    iat?: number;
+    exp?: number;
+    ttlSeconds?: number;
+    ownerBypass?: boolean;
+  } = {}
+) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const iat = opts.iat ?? nowSec;
+  const ttlSeconds = opts.ttlSeconds ?? 60;
+  const res = await signMembershipAttestationEd25519({
+    kid: opts.kid ?? TEST_ATTESTATION_KID_V1,
+    privateKeyPem: opts.privateKeyPem ?? attestKeyV1PrivatePem,
+    telegramId: String(telegramId),
+    iat,
+    exp: opts.exp ?? iat + ttlSeconds,
+    issuer: opts.iss,
+    audience: opts.aud,
+    purpose: opts.purpose,
+    channel: opts.ch,
+    jti: opts.jti,
+    ownerBypass: opts.ownerBypass,
+  });
+  return res;
+}
+
 async function generateAndroidDeviceFp160(): Promise<{
   spkiBytes: Uint8Array;
   fp160Hex: string;
@@ -114,6 +176,13 @@ beforeAll(async () => {
   rsaKeyV1PublicPem = v1.publicKeyPem;
   rsaKeyV2PrivatePem = v2.privateKeyPem;
   rsaKeyV2PublicPem = v2.publicKeyPem;
+
+  const att1 = await generateEd25519KeyPairPem();
+  const att2 = await generateEd25519KeyPairPem();
+  attestKeyV1PrivatePem = att1.privateKeyPem;
+  attestKeyV1PublicPem = att1.publicKeyPem;
+  attestKeyV2PrivatePem = att2.privateKeyPem;
+  attestKeyV2PublicPem = att2.publicKeyPem;
 });
 
 beforeEach(() => {
@@ -146,6 +215,9 @@ function createFreshTestContext(
     }),
     TRIAL_RSA_PRIVATE_KEY_PEM: rsaKeyV1PrivatePem,
     TRIAL_RSA_KEY_ID: 'edge-trial-rsa-v1',
+    TRIAL_ATTESTATION_ED25519_PUBLIC_KEYS_JSON: JSON.stringify({
+      [TEST_ATTESTATION_KID_V1]: attestKeyV1PublicPem,
+    }),
   };
 
   if (opts.seedSecrets !== false) {
@@ -232,10 +304,15 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
       fp160Hex: dev.fp160Hex,
       secretKey: TEST_HANDOFF_SECRET_V0,
     });
+    const att = await issueValidTestAttestation(7001);
     const res = await activateTrial(
-      {},
+      { membershipAttestation: att.attestationToken },
       {
-        initData: { user: { id: 7001, first_name: 'ProtectedUser' }, start_param: handoff.token },
+        initData: {
+          user: { id: 7001, first_name: 'ProtectedUser' },
+          auth_date: BASE_NOW_SEC,
+          start_param: handoff.token,
+        },
       }
     );
     expect(res.ok).toBe(true);
@@ -278,11 +355,13 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
     });
     clearTrialSecretsCache();
 
+    const att88001Initial = await issueValidTestAttestation(88001);
     const preflightFailedRes = await activateTrial(
-      {},
+      { membershipAttestation: att88001Initial.attestationToken },
       {
         initData: {
           user: { id: 88001, username: 'preflight_user', first_name: 'Preflight' },
+          auth_date: BASE_NOW_SEC,
           start_param: handoff.token,
         },
       }
@@ -331,10 +410,11 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
     setActiveTestSdkRuntime({ db: faultInjectedDb });
 
     const postInsertFaultRes = await activateTrial(
-      {},
+      { membershipAttestation: att88001Initial.attestationToken },
       {
         initData: {
           user: { id: 88001, username: 'preflight_user', first_name: 'Preflight' },
+          auth_date: BASE_NOW_SEC,
           start_param: handoff.token,
         },
       }
@@ -347,18 +427,36 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
     expect(await ctxState.dbClient.select().from(trialActivations).all()).toHaveLength(0);
     expect(await ctxState.dbClient.select().from(devices).all()).toHaveLength(0);
     expect(await ctxState.dbClient.select().from(users).all()).toHaveLength(0);
-    expect(await ctxState.dbClient.select().from(requestNonces).all()).toHaveLength(0);
+    // Handoff nonce was compensated cleanly, while the single-use attestation JTI remains burned
+    const noncesAfterPostFault = await ctxState.dbClient.select().from(requestNonces).all();
+    expect(noncesAfterPostFault).toHaveLength(1);
+    expect(noncesAfterPostFault[0]?.scope).toBe('trial_membership_attestation');
     expect(ctxState.dbClient.checkForeignKeys()).toHaveLength(0);
 
-    // 3. Clean retry succeeds once normal SDK DB client is restored
+    // 3. Reusing the burned attestation JTI must fail closed; clean retry with a fresh attestation succeeds
     setActiveTestSdkRuntime({ db: ctxState.dbClient });
     vi.setSystemTime(BASE_NOW_MS + 1000);
 
-    const retryRes = await activateTrial(
-      {},
+    const replaySpentAttRes = await activateTrial(
+      { membershipAttestation: att88001Initial.attestationToken },
       {
         initData: {
           user: { id: 88001, username: 'preflight_user', first_name: 'Preflight' },
+          auth_date: BASE_NOW_SEC + 1,
+          start_param: handoff.token,
+        },
+      }
+    );
+    expect(replaySpentAttRes.ok).toBe(false);
+    expect(replaySpentAttRes.code).toBe('ATTESTATION_REPLAYED');
+
+    const att88001Fresh = await issueValidTestAttestation(88001);
+    const retryRes = await activateTrial(
+      { membershipAttestation: att88001Fresh.attestationToken },
+      {
+        initData: {
+          user: { id: 88001, username: 'preflight_user', first_name: 'Preflight' },
+          auth_date: BASE_NOW_SEC + 1,
           start_param: handoff.token,
         },
       }
@@ -419,11 +517,13 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
     });
 
     vi.setSystemTime(retrySec * 1000);
+    const att89001 = await issueValidTestAttestation(89001);
     const reconciledRes = await activateTrial(
-      {},
+      { membershipAttestation: att89001.attestationToken },
       {
         initData: {
           user: { id: 89001, username: 'crashed_isolate_user', first_name: 'CrashTest' },
+          auth_date: retrySec,
           start_param: retryHandoff.token,
         },
       }
@@ -457,14 +557,16 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
     });
 
     // 1. Even if process.env has keys, activateTrial must NOT read process.env and must fail closed when kv is empty
+    const att99001 = await issueValidTestAttestation(99001);
     process.env.HANDOFF_SIGNING_SECRET = TEST_HANDOFF_SECRET_V0;
     process.env.TRIAL_RSA_PRIVATE_KEY_PEM = rsaKeyV1PrivatePem;
     try {
       const noKvRes = await activateTrial(
-        {},
+        { membershipAttestation: att99001.attestationToken },
         {
           initData: {
             user: { id: 99001, first_name: 'KvSecretUser' },
+            auth_date: BASE_NOW_SEC,
             start_param: handoffV0.token,
           },
         }
@@ -481,13 +583,15 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
       HANDOFF_HMAC_KEYS_JSON: JSON.stringify({ '0': TEST_HANDOFF_SECRET_V0 }),
       TRIAL_RSA_PRIVATE_KEY_PEM: rsaKeyV1PrivatePem,
       TRIAL_RSA_KEY_ID: 'edge-trial-rsa-v1',
+      TRIAL_ATTESTATION_ED25519_PUBLIC_KEYS_JSON: ctxState.env.TRIAL_ATTESTATION_ED25519_PUBLIC_KEYS_JSON,
     });
 
     const resV0 = await activateTrial(
-      {},
+      { membershipAttestation: att99001.attestationToken },
       {
         initData: {
           user: { id: 99001, first_name: 'KvSecretUser1' },
+          auth_date: BASE_NOW_SEC,
           start_param: handoffV0.token,
         },
       }
@@ -505,6 +609,7 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
       }),
       TRIAL_RSA_PRIVATE_KEY_PEM: rsaKeyV1PrivatePem,
       TRIAL_RSA_KEY_ID: 'edge-trial-rsa-v1',
+      TRIAL_ATTESTATION_ED25519_PUBLIC_KEYS_JSON: ctxState.env.TRIAL_ATTESTATION_ED25519_PUBLIC_KEYS_JSON,
     });
 
     const handoffV1 = await issueCompactHandoffToken({
@@ -514,12 +619,15 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
       secretKey: TEST_HANDOFF_SECRET_V1,
     });
 
-    vi.setSystemTime(BASE_NOW_MS + Math.min(10_000, TRIAL_SECRETS_CACHE_TTL_MS / 2));
+    const rotatedMs = BASE_NOW_MS + Math.min(10_000, TRIAL_SECRETS_CACHE_TTL_MS / 2);
+    vi.setSystemTime(rotatedMs);
+    const att99002 = await issueValidTestAttestation(99002);
     const resV1 = await activateTrial(
-      {},
+      { membershipAttestation: att99002.attestationToken },
       {
         initData: {
           user: { id: 99002, first_name: 'KvSecretUser2' },
+          auth_date: Math.floor(rotatedMs / 1000),
           start_param: handoffV1.token,
         },
       }
@@ -557,6 +665,7 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
       HANDOFF_HMAC_KEYS_JSON: JSON.stringify({ '0': TEST_HANDOFF_SECRET_V0 }),
       TRIAL_RSA_PRIVATE_KEY_PEM: rsaKeyV1PrivatePem,
       TRIAL_RSA_KEY_ID: 'edge-trial-rsa-v1',
+      TRIAL_ATTESTATION_ED25519_PUBLIC_KEYS_JSON: ctxState.env.TRIAL_ATTESTATION_ED25519_PUBLIC_KEYS_JSON,
     });
 
     const validToken0 = await issueCompactHandoffToken({
@@ -565,11 +674,16 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
       fp160Hex: devA.fp160Hex,
       secretKey: TEST_HANDOFF_SECRET_V0,
     });
+    const att91001 = await issueValidTestAttestation(91001);
 
     const warmRes = await activateTrial(
-      {},
+      { membershipAttestation: att91001.attestationToken },
       {
-        initData: { user: { id: 91001, first_name: 'WarmCacheUser' }, start_param: validToken0.token },
+        initData: {
+          user: { id: 91001, first_name: 'WarmCacheUser' },
+          auth_date: BASE_NOW_SEC,
+          start_param: validToken0.token,
+        },
       }
     );
     expect(warmRes.ok).toBe(true);
@@ -591,12 +705,19 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
     );
 
     vi.setSystemTime(BASE_NOW_MS + 1000);
+    const floodAtts = await Promise.all(
+      unknownKidTokens.map((_, idx) => issueValidTestAttestation(92000 + idx))
+    );
     const floodResults = await Promise.all(
       unknownKidTokens.map((tok, idx) =>
         activateTrial(
-          {},
+          { membershipAttestation: floodAtts[idx]!.attestationToken },
           {
-            initData: { user: { id: 92000 + idx, first_name: `Flood${idx}` }, start_param: tok.token },
+            initData: {
+              user: { id: 92000 + idx, first_name: `Flood${idx}` },
+              auth_date: BASE_NOW_SEC + 1,
+              start_param: tok.token,
+            },
           }
         )
       )
@@ -618,10 +739,15 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
       secretKey: TEST_HANDOFF_SECRET_V1,
     });
     vi.setSystemTime(BASE_NOW_MS + 3000);
+    const att93001 = await issueValidTestAttestation(93001);
     const cooldownRes = await activateTrial(
-      {},
+      { membershipAttestation: att93001.attestationToken },
       {
-        initData: { user: { id: 93001, first_name: 'CooldownTest' }, start_param: cooldownTok.token },
+        initData: {
+          user: { id: 93001, first_name: 'CooldownTest' },
+          auth_date: BASE_NOW_SEC + 3,
+          start_param: cooldownTok.token,
+        },
       }
     );
     expect(cooldownRes.ok).toBe(false);
@@ -631,11 +757,17 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
     // 3. After the 10s cooldown elapses (t0 + 1000 + TRIAL_SECRETS_REFRESH_COOLDOWN_MS + 100),
     // simulate a KV failure on refresh and confirm it fails closed (`SERVER_UNAVAILABLE`) and clears the cache.
     shouldFailRefresh = true;
-    vi.setSystemTime(BASE_NOW_MS + 1000 + TRIAL_SECRETS_REFRESH_COOLDOWN_MS + 100);
+    const afterCooldownMs = BASE_NOW_MS + 1000 + TRIAL_SECRETS_REFRESH_COOLDOWN_MS + 100;
+    vi.setSystemTime(afterCooldownMs);
+    const att93002 = await issueValidTestAttestation(93002);
     const failedRefreshRes = await activateTrial(
-      {},
+      { membershipAttestation: att93002.attestationToken },
       {
-        initData: { user: { id: 93002, first_name: 'FailedRefresh' }, start_param: cooldownTok.token },
+        initData: {
+          user: { id: 93002, first_name: 'FailedRefresh' },
+          auth_date: Math.floor(afterCooldownMs / 1000),
+          start_param: cooldownTok.token,
+        },
       }
     );
     expect(failedRefreshRes.ok).toBe(false);
@@ -674,6 +806,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.2.1 — 48-Byte (64-Char Base64URL) HMAC-S
     const shortConfigCheck = await validateServerSigningConfig({
       handoffKeyMap: { '0': '0123456789abcdef0123456789abcdef' },
       trialRsaPrivateKeyPem: rsaKeyV1PrivatePem,
+      attestationPublicKeyMap: { [TEST_ATTESTATION_KID_V1]: attestKeyV1PublicPem },
     });
     expect(shortConfigCheck.ok).toBe(false);
     expect(shortConfigCheck.reason).toBe('INVALID_HANDOFF_HMAC_SECRET');
@@ -891,14 +1024,16 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       secretKey: TEST_HANDOFF_SECRET_V0,
     });
 
+    const att = await issueValidTestAttestation(9001001);
     const ctx = {
       initData: {
         user: { id: 9001001, username: 'amir_edge_user', first_name: 'Amir' },
+        auth_date: BASE_NOW_SEC,
         start_param: handoff.token,
       },
     };
 
-    const firstRes = await activateTrial({}, ctx);
+    const firstRes = await activateTrial({ membershipAttestation: att.attestationToken }, ctx);
     expect(firstRes.ok).toBe(true);
     expect(firstRes.code).toBe('TRIAL_ACTIVATED');
     expect(firstRes.recovered).toBe(false);
@@ -914,10 +1049,19 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
     expect(verifiedReceipt.ok).toBe(true);
     expect(verifiedReceipt.payload.exp - verifiedReceipt.payload.nbf).toBe(TRIAL_DURATION_SECONDS);
 
-    // Replaying the exact same handoff token (`attempt_id`) is rejected with REQUEST_REPLAYED
-    const replayRes = await activateTrial({}, ctx);
-    expect(replayRes.ok).toBe(false);
-    expect(replayRes.code).toBe('REQUEST_REPLAYED');
+    // Replaying with the exact same attestation is rejected with ATTESTATION_REPLAYED,
+    // and presenting a fresh attestation with the same handoff token (`attempt_id`) is rejected with REQUEST_REPLAYED.
+    const replayAttRes = await activateTrial({ membershipAttestation: att.attestationToken }, ctx);
+    expect(replayAttRes.ok).toBe(false);
+    expect(replayAttRes.code).toBe('ATTESTATION_REPLAYED');
+
+    const attFresh = await issueValidTestAttestation(9001001);
+    const replayHandoffRes = await activateTrial(
+      { membershipAttestation: attFresh.attestationToken },
+      ctx
+    );
+    expect(replayHandoffRes.ok).toBe(false);
+    expect(replayHandoffRes.code).toBe('REQUEST_REPLAYED');
   });
 
   it('[Scenario 1: Same user + same device + repeated request] recovers the original Trial receipt without extending expiry', async () => {
@@ -931,11 +1075,13 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       secretKey: TEST_HANDOFF_SECRET_V0,
     });
 
+    const att1 = await issueValidTestAttestation(9002002);
     const initialRes = await activateTrial(
-      {},
+      { membershipAttestation: att1.attestationToken },
       {
         initData: {
           user: { id: 9002002, username: 'recovery_user', first_name: 'Recovery' },
+          auth_date: BASE_NOW_SEC,
           start_param: handoff1.token,
         },
       }
@@ -953,11 +1099,13 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
     });
 
     vi.setSystemTime(retryNowSec * 1000);
+    const att2 = await issueValidTestAttestation(9002002);
     const recoveredRes = await activateTrial(
-      {},
+      { membershipAttestation: att2.attestationToken },
       {
         initData: {
           user: { id: 9002002, username: 'recovery_user', first_name: 'Recovery' },
+          auth_date: retryNowSec,
           start_param: handoff2.token,
         },
       }
@@ -998,10 +1146,15 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       fp160Hex: dev1.fp160Hex,
       secretKey: TEST_HANDOFF_SECRET_V0,
     });
+    const att1 = await issueValidTestAttestation(11111);
     const res1 = await activateTrial(
-      {},
+      { membershipAttestation: att1.attestationToken },
       {
-        initData: { user: { id: 11111, first_name: 'UserOne' }, start_param: t1.token },
+        initData: {
+          user: { id: 11111, first_name: 'UserOne' },
+          auth_date: BASE_NOW_SEC,
+          start_param: t1.token,
+        },
       }
     );
     expect(res1.ok).toBe(true);
@@ -1014,10 +1167,15 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       secretKey: TEST_HANDOFF_SECRET_V0,
     });
     vi.setSystemTime(BASE_NOW_MS + 5000);
+    const att2 = await issueValidTestAttestation(11111);
     const sameUserNewDevice = await activateTrial(
-      {},
+      { membershipAttestation: att2.attestationToken },
       {
-        initData: { user: { id: 11111, first_name: 'UserOne' }, start_param: t2.token },
+        initData: {
+          user: { id: 11111, first_name: 'UserOne' },
+          auth_date: BASE_NOW_SEC + 5,
+          start_param: t2.token,
+        },
       }
     );
     expect(sameUserNewDevice.ok).toBe(false);
@@ -1032,10 +1190,15 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       secretKey: TEST_HANDOFF_SECRET_V0,
     });
     vi.setSystemTime(BASE_NOW_MS + 10000);
+    const att3 = await issueValidTestAttestation(22222);
     const newUserSameDevice = await activateTrial(
-      {},
+      { membershipAttestation: att3.attestationToken },
       {
-        initData: { user: { id: 22222, first_name: 'UserTwo' }, start_param: t3.token },
+        initData: {
+          user: { id: 22222, first_name: 'UserTwo' },
+          auth_date: BASE_NOW_SEC + 10,
+          start_param: t3.token,
+        },
       }
     );
     expect(newUserSameDevice.ok).toBe(false);
@@ -1073,17 +1236,27 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       secretKey: TEST_HANDOFF_SECRET_V0,
     });
 
+    const attA = await issueValidTestAttestation(30001);
     const resA = await activateTrial(
-      {},
+      { membershipAttestation: attA.attestationToken },
       {
-        initData: { user: { id: 30001, first_name: 'Alice' }, start_param: tokA.token },
+        initData: {
+          user: { id: 30001, first_name: 'Alice' },
+          auth_date: BASE_NOW_SEC,
+          start_param: tokA.token,
+        },
       }
     );
     vi.setSystemTime(BASE_NOW_MS + 1000);
+    const attB = await issueValidTestAttestation(30002);
     const resB = await activateTrial(
-      {},
+      { membershipAttestation: attB.attestationToken },
       {
-        initData: { user: { id: 30002, first_name: 'Bob' }, start_param: tokB.token },
+        initData: {
+          user: { id: 30002, first_name: 'Bob' },
+          auth_date: BASE_NOW_SEC + 1,
+          start_param: tokB.token,
+        },
       }
     );
 
@@ -1101,10 +1274,15 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       secretKey: TEST_HANDOFF_SECRET_V0,
     });
     vi.setSystemTime(BASE_NOW_MS + 2000);
+    const attCross = await issueValidTestAttestation(30001);
     const resCross = await activateTrial(
-      {},
+      { membershipAttestation: attCross.attestationToken },
       {
-        initData: { user: { id: 30001, first_name: 'Alice' }, start_param: tokCross.token },
+        initData: {
+          user: { id: 30001, first_name: 'Alice' },
+          auth_date: BASE_NOW_SEC + 2,
+          start_param: tokCross.token,
+        },
       }
     );
     expect(resCross.ok).toBe(false);
@@ -1130,13 +1308,17 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       )
     );
 
+    const atts = await Promise.all(
+      tokens.map(() => issueValidTestAttestation(44444))
+    );
     const results = await Promise.all(
-      tokens.map((tok) =>
+      tokens.map((tok, idx) =>
         activateTrial(
-          {},
+          { membershipAttestation: atts[idx]!.attestationToken },
           {
             initData: {
               user: { id: 44444, username: 'concurrent_same_user', first_name: 'SameUser' },
+              auth_date: BASE_NOW_SEC,
               start_param: tok.token,
             },
           }
@@ -1177,11 +1359,13 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
           fp160Hex: sharedDev.fp160Hex,
           secretKey: TEST_HANDOFF_SECRET_V0,
         });
+        const att = await issueValidTestAttestation(50000 + idx);
         return activateTrial(
-          {},
+          { membershipAttestation: att.attestationToken },
           {
             initData: {
               user: { id: 50000 + idx, first_name: `Racer${idx}` },
+              auth_date: BASE_NOW_SEC,
               start_param: tok.token,
             },
           }
@@ -1210,11 +1394,13 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
           fp160Hex: anotherDev.fp160Hex,
           secretKey: TEST_HANDOFF_SECRET_V0,
         });
+        const att = await issueValidTestAttestation(winningTelegramId);
         return activateTrial(
-          {},
+          { membershipAttestation: att.attestationToken },
           {
             initData: {
               user: { id: winningTelegramId, first_name: 'WinnerTryingMoreDevices' },
+              auth_date: BASE_NOW_SEC,
               start_param: tok.token,
             },
           }
@@ -1315,18 +1501,29 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       },
     };
 
+    const att60001 = await issueValidTestAttestation(60001);
+    const att60002 = await issueValidTestAttestation(60002);
+
     setActiveTestSdkRuntime({ db: barrierDbClient, kv: ctxState.kvStore });
     const [resA, resB] = await Promise.all([
       activateTrial(
-        {},
+        { membershipAttestation: att60001.attestationToken },
         {
-          initData: { user: { id: 60001, first_name: 'BarrierUserA' }, start_param: tokUserA.token },
+          initData: {
+            user: { id: 60001, first_name: 'BarrierUserA' },
+            auth_date: BASE_NOW_SEC,
+            start_param: tokUserA.token,
+          },
         }
       ),
       activateTrial(
-        {},
+        { membershipAttestation: att60002.attestationToken },
         {
-          initData: { user: { id: 60002, first_name: 'BarrierUserB' }, start_param: tokUserB.token },
+          initData: {
+            user: { id: 60002, first_name: 'BarrierUserB' },
+            auth_date: BASE_NOW_SEC,
+            start_param: tokUserB.token,
+          },
         }
       ),
     ]);
@@ -1410,7 +1607,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       expect(challengeRes.challenge).toMatch(/^[0-9a-f]{64}$/);
       expect(challengeRes.ttlSeconds).toBe(ADMIN_CHALLENGE_TTL_SECONDS);
 
-      // Step 2: Provision v1 secrets using the issued challenge
+      // Step 2: Provision v1 secrets using the issued challenge (including Ed25519 attestation public key)
       const provisionV1Res = await adminProvisionSecrets(
         {
           action: 'provisionSecrets',
@@ -1421,6 +1618,9 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
             },
             trialRsaPrivateKeyPem: rsaKeyV1PrivatePem,
             trialRsaKeyId: 'edge-trial-rsa-v1',
+            attestationEd25519PublicKeys: {
+              [TEST_ATTESTATION_KID_V1]: attestKeyV1PublicPem,
+            },
           },
         },
         { initData: ownerInitData }
@@ -1431,6 +1631,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       expect(provisionV1Res.ownerTelegramId).toBe(OWNER_TELEGRAM_ID);
       expect(provisionV1Res.activeHmacKids).toEqual(['0']);
       expect(provisionV1Res.trialRsaKeyId).toBe('edge-trial-rsa-v1');
+      expect(provisionV1Res.activeAttestationKids).toEqual([TEST_ATTESTATION_KID_V1]);
       expect(provisionV1Res.configVersion).toBe(1);
       expect(provisionV1Res.cacheInvalidation).toEqual({
         sameIsolateCleared: true,
@@ -1446,12 +1647,14 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
         fp160Hex: fpA,
         secretKey: TEST_HANDOFF_SECRET_V0,
       });
+      const att88001 = await issueValidTestAttestation(88001);
 
       const trialRes = await activateTrial(
-        {},
+        { membershipAttestation: att88001.attestationToken },
         {
           initData: {
             user: { id: 88001, first_name: 'ProvisionedUser1' },
+            auth_date: BASE_NOW_SEC,
             start_param: tokA.token,
           },
         }
@@ -2004,6 +2207,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
         ownerTelegramId: OWNER_TELEGRAM_ID,
         activeHmacKids: ['0', '1'],
         trialRsaKeyId: 'edge-trial-rsa-v1',
+        activeAttestationKids: [],
         configVersion: 1,
         timestamp: new Date(BASE_NOW_MS).toISOString(),
         result: 'SUCCESS',
@@ -2089,6 +2293,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
           configVersion: 0,
           activeHmacKids: [],
           trialRsaKeyId: null,
+          activeAttestationKids: [],
           updatedAt: null,
           updatedByTelegramId: null,
         });
@@ -2122,6 +2327,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
           configVersion: 1,
           activeHmacKids: ['0'],
           trialRsaKeyId: 'edge-trial-rsa-v1',
+          activeAttestationKids: [],
           updatedAt: new Date(BASE_NOW_MS).toISOString(),
           updatedByTelegramId: OWNER_TELEGRAM_ID,
         });
@@ -2218,13 +2424,15 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
         secretKey: TEST_HANDOFF_SECRET_V0,
       });
 
+      const att94001 = await issueValidTestAttestation(94001);
       const secretInjectedRes = await activateTrial(
-        {},
+        { membershipAttestation: att94001.attestationToken },
         {
           secretOverride: emptyCtx.env,
           env: emptyCtx.env,
           initData: {
             user: { id: 94001, first_name: 'InjectedSecretAttempt' },
+            auth_date: BASE_NOW_SEC,
             start_param: tok.token,
           },
         } as unknown as Record<string, unknown>
@@ -2249,8 +2457,9 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       });
       clearTrialSecretsCache();
 
+      const att94002 = await issueValidTestAttestation(94002);
       const ignoredHooksRes = await activateTrial(
-        {},
+        { membershipAttestation: att94002.attestationToken },
         {
           db: decoyDb,
           kv: decoyEmptyKv,
@@ -2260,6 +2469,7 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
           },
           initData: {
             user: { id: 94002, first_name: 'CleanRuntimeUser' },
+            auth_date: BASE_NOW_SEC,
             start_param: tok.token,
           },
         } as unknown as Record<string, unknown>
@@ -2325,6 +2535,556 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
 
       decoySqlite.close();
       emptyCtx.rawSqlite.close();
+    });
+  });
+
+  // ============================================================================
+  // Phase 1.8.4.3.2 — Direct Trial RPC Membership Attestation Security Suite
+  // ============================================================================
+  describe('Phase 1.8.4.3.2 — Direct Trial RPC Membership Attestation & Bypass Elimination', () => {
+    const OWNER_TELEGRAM_ID = '831704732';
+
+    async function expectZeroDbMutations(dbClient: ReturnType<typeof createTgcloudSqliteClient>) {
+      expect(await dbClient.select().from(users).all()).toHaveLength(0);
+      expect(await dbClient.select().from(devices).all()).toHaveLength(0);
+      expect(await dbClient.select().from(trialActivations).all()).toHaveLength(0);
+      expect(await dbClient.select().from(requestNonces).all()).toHaveLength(0);
+      expect(await dbClient.select().from(auditLogs).all()).toHaveLength(0);
+    }
+
+    it('25. Rejects direct non-member / unattested call to activateTrial with zero DB mutations or receipt', async () => {
+      const ctxState = createFreshTestContext();
+      const dev = await generateAndroidDeviceFp160();
+      const handoff = await issueCompactHandoffToken({
+        kid: 0,
+        exp: BASE_NOW_SEC + 300,
+        fp160Hex: dev.fp160Hex,
+        secretKey: TEST_HANDOFF_SECRET_V0,
+      });
+
+      const nonMemberDirectRes = await activateTrial(
+        {},
+        {
+          initData: {
+            user: { id: 710001, username: 'bypass_attacker', first_name: 'NonMember' },
+            auth_date: BASE_NOW_SEC,
+            start_param: handoff.token,
+          },
+        }
+      );
+
+      expect(nonMemberDirectRes.ok).toBe(false);
+      expect(nonMemberDirectRes.code).toBe('CHANNEL_MEMBERSHIP_REQUIRED');
+      expect(nonMemberDirectRes.reason).toBe('MISSING_MEMBERSHIP_ATTESTATION');
+      expect(nonMemberDirectRes.channel).toBe(ATTESTATION_REQUIRED_CHANNEL);
+      expect(nonMemberDirectRes.receiptToken).toBeUndefined();
+      await expectZeroDbMutations(ctxState.dbClient);
+      ctxState.rawSqlite.close();
+    });
+
+    it('26. Rejects forged, bit-flipped, wrong-key, unknown-kid, and malformed Ed25519 attestations with zero DB mutations', async () => {
+      const ctxState = createFreshTestContext();
+      const dev = await generateAndroidDeviceFp160();
+      const handoff = await issueCompactHandoffToken({
+        kid: 0,
+        exp: BASE_NOW_SEC + 300,
+        fp160Hex: dev.fp160Hex,
+        secretKey: TEST_HANDOFF_SECRET_V0,
+      });
+
+      const validAtt = await issueValidTestAttestation(710002);
+      const [payloadSeg, sigSeg] = validAtt.attestationToken.split('.');
+
+      // 26a. Tampered signature byte
+      const sigBytes = base64UrlToBytes(sigSeg!)!;
+      sigBytes[0]! ^= 0xff;
+      const forgedSigToken = `${payloadSeg}.${bytesToBase64Url(sigBytes)}`;
+
+      const forgedRes = await activateTrial(
+        { membershipAttestation: forgedSigToken },
+        {
+          initData: {
+            user: { id: 710002, first_name: 'Forged' },
+            auth_date: BASE_NOW_SEC,
+            start_param: handoff.token,
+          },
+        }
+      );
+      expect(forgedRes.ok).toBe(false);
+      expect(forgedRes.code).toBe('CHANNEL_MEMBERSHIP_REQUIRED');
+      expect(forgedRes.reason).toBe('INVALID_ATTESTATION_SIGNATURE');
+
+      // 26b. Signed by untrusted Ed25519 keypair under v1 kid
+      const untrustedKey = await generateEd25519KeyPairPem();
+      const wrongKeyAtt = await issueValidTestAttestation(710002, {
+        kid: TEST_ATTESTATION_KID_V1,
+        privateKeyPem: untrustedKey.privateKeyPem,
+      });
+      const wrongKeyRes = await activateTrial(
+        { membershipAttestation: wrongKeyAtt.attestationToken },
+        {
+          initData: {
+            user: { id: 710002, first_name: 'WrongKey' },
+            auth_date: BASE_NOW_SEC,
+            start_param: handoff.token,
+          },
+        }
+      );
+      expect(wrongKeyRes.ok).toBe(false);
+      expect(wrongKeyRes.code).toBe('CHANNEL_MEMBERSHIP_REQUIRED');
+      expect(wrongKeyRes.reason).toBe('INVALID_ATTESTATION_SIGNATURE');
+
+      // 26c. Unknown attestation kid
+      const unknownKidAtt = await issueValidTestAttestation(710002, {
+        kid: 'attacker-attest-v99',
+        privateKeyPem: untrustedKey.privateKeyPem,
+      });
+      const unknownKidRes = await activateTrial(
+        { membershipAttestation: unknownKidAtt.attestationToken },
+        {
+          initData: {
+            user: { id: 710002, first_name: 'UnknownKid' },
+            auth_date: BASE_NOW_SEC,
+            start_param: handoff.token,
+          },
+        }
+      );
+      expect(unknownKidRes.ok).toBe(false);
+      expect(unknownKidRes.code).toBe('CHANNEL_MEMBERSHIP_REQUIRED');
+      expect(unknownKidRes.reason).toBe('UNKNOWN_ATTESTATION_KEY_ID');
+
+      // 26d. Client-crafted RSA or unsigned JSON blob
+      const malformedRes = await activateTrial(
+        { membershipAttestation: 'not.valid.token' },
+        {
+          initData: {
+            user: { id: 710002, first_name: 'Malformed' },
+            auth_date: BASE_NOW_SEC,
+            start_param: handoff.token,
+          },
+        }
+      );
+      expect(malformedRes.ok).toBe(false);
+      expect(malformedRes.code).toBe('CHANNEL_MEMBERSHIP_REQUIRED');
+      expect(malformedRes.reason).toBe('INVALID_ATTESTATION_FORMAT');
+
+      await expectZeroDbMutations(ctxState.dbClient);
+      ctxState.rawSqlite.close();
+    });
+
+    it('27. Rejects expired, overlong TTL (>120s), future-dated, wrong-user, wrong-channel, and wrong-audience/purpose attestations', async () => {
+      const ctxState = createFreshTestContext();
+      const dev = await generateAndroidDeviceFp160();
+      const handoff = await issueCompactHandoffToken({
+        kid: 0,
+        exp: BASE_NOW_SEC + 300,
+        fp160Hex: dev.fp160Hex,
+        secretKey: TEST_HANDOFF_SECRET_V0,
+      });
+      const baseInit = {
+        user: { id: 710003, first_name: 'ClaimChecker' },
+        auth_date: BASE_NOW_SEC,
+        start_param: handoff.token,
+      };
+
+      // 27a. Expired attestation (nowSec === exp)
+      const expiredAtt = await issueValidTestAttestation(710003, {
+        iat: BASE_NOW_SEC - 60,
+        exp: BASE_NOW_SEC,
+      });
+      const expiredRes = await activateTrial(
+        { membershipAttestation: expiredAtt.attestationToken },
+        { initData: baseInit }
+      );
+      expect(expiredRes.ok).toBe(false);
+      expect(expiredRes.reason).toBe('ATTESTATION_EXPIRED');
+
+      // 27b. TTL > 120s even if validly signed
+      const overlongAtt = await issueValidTestAttestation(710003, {
+        iat: BASE_NOW_SEC,
+        exp: BASE_NOW_SEC + 121,
+      });
+      const overlongRes = await activateTrial(
+        { membershipAttestation: overlongAtt.attestationToken },
+        { initData: baseInit }
+      );
+      expect(overlongRes.ok).toBe(false);
+      expect(overlongRes.reason).toBe('ATTESTATION_TTL_EXCEEDS_MAX');
+
+      // 27c. Future iat (> nowSec + 30s)
+      const futureAtt = await issueValidTestAttestation(710003, {
+        iat: BASE_NOW_SEC + 31,
+        exp: BASE_NOW_SEC + 91,
+      });
+      const futureRes = await activateTrial(
+        { membershipAttestation: futureAtt.attestationToken },
+        { initData: baseInit }
+      );
+      expect(futureRes.ok).toBe(false);
+      expect(futureRes.reason).toBe('ATTESTATION_FUTURE_DATED');
+
+      // 27d. Wrong Telegram user (member 710099 obtains valid attestation, attacker 710003 submits it)
+      const otherUserAtt = await issueValidTestAttestation(710099);
+      const wrongUserRes = await activateTrial(
+        { membershipAttestation: otherUserAtt.attestationToken },
+        { initData: baseInit }
+      );
+      expect(wrongUserRes.ok).toBe(false);
+      expect(wrongUserRes.reason).toBe('ATTESTATION_SUBJECT_MISMATCH');
+
+      // 27e. Wrong channel
+      const wrongChanAtt = await issueValidTestAttestation(710003, {
+        ch: '@SOME_OTHER_CHANNEL',
+      });
+      const wrongChanRes = await activateTrial(
+        { membershipAttestation: wrongChanAtt.attestationToken },
+        { initData: baseInit }
+      );
+      expect(wrongChanRes.ok).toBe(false);
+      expect(wrongChanRes.reason).toBe('ATTESTATION_CHANNEL_MISMATCH');
+
+      // 27f. Wrong purpose / audience / issuer
+      const wrongPurposeAtt = await issueValidTestAttestation(710003, {
+        purpose: 'account_pairing',
+      });
+      const wrongPurposeRes = await activateTrial(
+        { membershipAttestation: wrongPurposeAtt.attestationToken },
+        { initData: baseInit }
+      );
+      expect(wrongPurposeRes.ok).toBe(false);
+      expect(wrongPurposeRes.reason).toBe('ATTESTATION_PURPOSE_MISMATCH');
+
+      const wrongAudAtt = await issueValidTestAttestation(710003, {
+        aud: 'tgcloud:otherEndpoint',
+      });
+      const wrongAudRes = await activateTrial(
+        { membershipAttestation: wrongAudAtt.attestationToken },
+        { initData: baseInit }
+      );
+      expect(wrongAudRes.ok).toBe(false);
+      expect(wrongAudRes.reason).toBe('ATTESTATION_AUDIENCE_MISMATCH');
+
+      const wrongIssAtt = await issueValidTestAttestation(710003, {
+        iss: 'attacker-issuer',
+      });
+      const wrongIssRes = await activateTrial(
+        { membershipAttestation: wrongIssAtt.attestationToken },
+        { initData: baseInit }
+      );
+      expect(wrongIssRes.ok).toBe(false);
+      expect(wrongIssRes.reason).toBe('ATTESTATION_ISSUER_MISMATCH');
+
+      await expectZeroDbMutations(ctxState.dbClient);
+      ctxState.rawSqlite.close();
+    });
+
+    it('28. Enforces atomic single-use JTI across sequential & 10-way concurrent replay and validates initData.auth_date freshness', async () => {
+      const ctxState = createFreshTestContext();
+      const dev = await generateAndroidDeviceFp160();
+
+      // 28a. Expired auth_date, future auth_date, and missing auth_date rejected BEFORE touching DB or burning JTI
+      const validHandoff = await issueCompactHandoffToken({
+        kid: 0,
+        exp: BASE_NOW_SEC + 300,
+        fp160Hex: dev.fp160Hex,
+        secretKey: TEST_HANDOFF_SECRET_V0,
+      });
+      const unspentAtt = await issueValidTestAttestation(710004);
+
+      const missingAuthRes = await activateTrial(
+        { membershipAttestation: unspentAtt.attestationToken },
+        {
+          initData: {
+            user: { id: 710004, first_name: 'AuthCheck' },
+            start_param: validHandoff.token,
+          },
+        }
+      );
+      expect(missingAuthRes.ok).toBe(false);
+      expect(missingAuthRes.code).toBe('AUTH_DATE_INVALID');
+
+      const expiredAuthRes = await activateTrial(
+        { membershipAttestation: unspentAtt.attestationToken },
+        {
+          initData: {
+            user: { id: 710004, first_name: 'AuthCheck' },
+            auth_date: BASE_NOW_SEC - 301,
+            start_param: validHandoff.token,
+          },
+        }
+      );
+      expect(expiredAuthRes.ok).toBe(false);
+      expect(expiredAuthRes.code).toBe('AUTH_DATE_EXPIRED');
+
+      const futureAuthRes = await activateTrial(
+        { membershipAttestation: unspentAtt.attestationToken },
+        {
+          initData: {
+            user: { id: 710004, first_name: 'AuthCheck' },
+            auth_date: BASE_NOW_SEC + 31,
+            start_param: validHandoff.token,
+          },
+        }
+      );
+      expect(futureAuthRes.ok).toBe(false);
+      expect(futureAuthRes.code).toBe('AUTH_DATE_FUTURE');
+      await expectZeroDbMutations(ctxState.dbClient);
+
+      // 28b. Concurrent JTI replay: 10 parallel requests with 10 valid distinct handoff tokens
+      //      but the SAME attestation JTI -> strictly 1 succeeds, 9 fail with ATTESTATION_REPLAYED.
+      const distinctHandoffs = await Promise.all(
+        Array.from({ length: 10 }, () =>
+          issueCompactHandoffToken({
+            kid: 0,
+            exp: BASE_NOW_SEC + 300,
+            fp160Hex: dev.fp160Hex,
+            secretKey: TEST_HANDOFF_SECRET_V0,
+          })
+        )
+      );
+
+      const concurrentResults = await Promise.all(
+        distinctHandoffs.map((tok) =>
+          activateTrial(
+            { membershipAttestation: unspentAtt.attestationToken },
+            {
+              initData: {
+                user: { id: 710004, first_name: 'AuthCheck' },
+                auth_date: BASE_NOW_SEC,
+                start_param: tok.token,
+              },
+            }
+          )
+        )
+      );
+
+      const successes = concurrentResults.filter((r) => r.ok && r.code === 'TRIAL_ACTIVATED');
+      const jtiReplays = concurrentResults.filter((r) => !r.ok && r.code === 'ATTESTATION_REPLAYED');
+      expect(successes).toHaveLength(1);
+      expect(jtiReplays).toHaveLength(9);
+
+      // Verify Trial was activated exactly once and RSA receipt is valid
+      expect(await ctxState.dbClient.select().from(trialActivations).all()).toHaveLength(1);
+      const receiptVerify = await verifyTrialReceiptRsa2048({
+        receiptToken: successes[0]!.receiptToken,
+        publicKeyMap: { 'edge-trial-rsa-v1': rsaKeyV1PublicPem },
+        nowSec: BASE_NOW_SEC,
+        expectedFp160Hex: dev.fp160Hex,
+      });
+      expect(receiptVerify.ok).toBe(true);
+
+      // 28c. Owner direct unattested call STILL fails closed (no bypass without backend attestation)
+      const ownerDev = await generateAndroidDeviceFp160();
+      const ownerHandoff = await issueCompactHandoffToken({
+        kid: 0,
+        exp: BASE_NOW_SEC + 300,
+        fp160Hex: ownerDev.fp160Hex,
+        secretKey: TEST_HANDOFF_SECRET_V0,
+      });
+      const unattestedOwnerRes = await activateTrial(
+        {},
+        {
+          initData: {
+            user: { id: 831704732, first_name: 'AMIRBTC' },
+            auth_date: BASE_NOW_SEC,
+            start_param: ownerHandoff.token,
+          },
+        }
+      );
+      expect(unattestedOwnerRes.ok).toBe(false);
+      expect(unattestedOwnerRes.code).toBe('CHANNEL_MEMBERSHIP_REQUIRED');
+
+      // Attested Owner call with ownerBypass=true succeeds cleanly
+      const ownerAtt = await issueValidTestAttestation(831704732, { ownerBypass: true });
+      const attestedOwnerRes = await activateTrial(
+        { membershipAttestation: ownerAtt.attestationToken },
+        {
+          initData: {
+            user: { id: 831704732, first_name: 'AMIRBTC' },
+            auth_date: BASE_NOW_SEC,
+            start_param: ownerHandoff.token,
+          },
+        }
+      );
+      expect(attestedOwnerRes.ok).toBe(true);
+      expect(attestedOwnerRes.code).toBe('TRIAL_ACTIVATED');
+
+      ctxState.rawSqlite.close();
+    });
+
+    it('29. Supports Ed25519 attestation public key provisioning/rotation, rejects private keys in KV config, and verifies immediate consistent KV refresh', async () => {
+      const ctxState = createFreshTestContext(BASE_NOW_MS, { seedSecrets: false });
+      await ctxState.kvStore.set(ADMIN_OWNER_KV_KEY, OWNER_TELEGRAM_ID);
+      const ownerInitData = {
+        user: { id: Number(OWNER_TELEGRAM_ID), first_name: 'AMIRBTC' },
+        auth_date: BASE_NOW_SEC,
+      };
+
+      const ch1 = await adminProvisionSecrets(
+        { action: 'issueChallenge' },
+        { initData: ownerInitData }
+      );
+
+      // 29a. Reject private key supplied as attestation public key
+      let caughtPrivateErr: unknown = null;
+      try {
+        await adminProvisionSecrets(
+          {
+            action: 'provisionSecrets',
+            challenge: ch1.challenge,
+            config: {
+              handoffHmacKeys: { '0': TEST_HANDOFF_SECRET_V0 },
+              trialRsaPrivateKeyPem: rsaKeyV1PrivatePem,
+              trialRsaKeyId: 'edge-trial-rsa-v1',
+              attestationEd25519PublicKeys: {
+                [TEST_ATTESTATION_KID_V1]: attestKeyV1PrivatePem,
+              },
+            },
+          },
+          { initData: ownerInitData }
+        );
+      } catch (err) {
+        caughtPrivateErr = err;
+      }
+      expect(caughtPrivateErr).toBeInstanceOf(EndpointError);
+      expect((caughtPrivateErr as EndpointError).parameters?.code).toBe(
+        'INVALID_ATTESTATION_PUBLIC_KEYS'
+      );
+      expect((caughtPrivateErr as EndpointError).parameters?.reason).toBe(
+        'PRIVATE_KEY_FORBIDDEN_IN_ATTESTATION_PUBLIC_KEY'
+      );
+
+      // 29b. Provision v1 Ed25519 public key and warm isolate cache
+      const prov1 = await adminProvisionSecrets(
+        {
+          action: 'provisionSecrets',
+          challenge: ch1.challenge,
+          config: {
+            handoffHmacKeys: { '0': TEST_HANDOFF_SECRET_V0 },
+            trialRsaPrivateKeyPem: rsaKeyV1PrivatePem,
+            trialRsaKeyId: 'edge-trial-rsa-v1',
+            attestationEd25519PublicKeys: {
+              [TEST_ATTESTATION_KID_V1]: attestKeyV1PublicPem,
+            },
+          },
+        },
+        { initData: ownerInitData }
+      );
+      expect(prov1.activeAttestationKids).toEqual([TEST_ATTESTATION_KID_V1]);
+
+      const dev1 = await generateAndroidDeviceFp160();
+      const tok1 = await issueCompactHandoffToken({
+        kid: 0,
+        exp: BASE_NOW_SEC + 300,
+        fp160Hex: dev1.fp160Hex,
+        secretKey: TEST_HANDOFF_SECRET_V0,
+      });
+      const attV1 = await issueValidTestAttestation(720001, {
+        kid: TEST_ATTESTATION_KID_V1,
+        privateKeyPem: attestKeyV1PrivatePem,
+      });
+      const res1 = await activateTrial(
+        { membershipAttestation: attV1.attestationToken },
+        {
+          initData: {
+            user: { id: 720001, first_name: 'RotUser1' },
+            auth_date: BASE_NOW_SEC,
+            start_param: tok1.token,
+          },
+        }
+      );
+      expect(res1.ok).toBe(true);
+
+      // 29c. Rotate directly in KV to v1+v2 without clearing cache -> immediate `{ consistent: true }` refresh picks up v2
+      await ctxState.kvStore.set(TRIAL_SECRETS_KV_KEY, {
+        HANDOFF_HMAC_KEYS_JSON: JSON.stringify({ '0': TEST_HANDOFF_SECRET_V0 }),
+        TRIAL_RSA_PRIVATE_KEY_PEM: rsaKeyV1PrivatePem,
+        TRIAL_RSA_KEY_ID: 'edge-trial-rsa-v1',
+        TRIAL_ATTESTATION_ED25519_PUBLIC_KEYS_JSON: JSON.stringify({
+          [TEST_ATTESTATION_KID_V1]: attestKeyV1PublicPem,
+          [TEST_ATTESTATION_KID_V2]: attestKeyV2PublicPem,
+        }),
+        configVersion: 2,
+      });
+
+      vi.setSystemTime(BASE_NOW_MS + 2_000);
+      const dev2 = await generateAndroidDeviceFp160();
+      const tok2 = await issueCompactHandoffToken({
+        kid: 0,
+        exp: BASE_NOW_SEC + 300,
+        fp160Hex: dev2.fp160Hex,
+        secretKey: TEST_HANDOFF_SECRET_V0,
+      });
+      const attV2 = await issueValidTestAttestation(720002, {
+        kid: TEST_ATTESTATION_KID_V2,
+        privateKeyPem: attestKeyV2PrivatePem,
+      });
+      const res2 = await activateTrial(
+        { membershipAttestation: attV2.attestationToken },
+        {
+          initData: {
+            user: { id: 720002, first_name: 'RotUser2' },
+            auth_date: BASE_NOW_SEC + 2,
+            start_param: tok2.token,
+          },
+        }
+      );
+      expect(res2.ok).toBe(true);
+
+      // 29d. Helper sanity check: verifyMembershipAttestationEd25519 accepts verified v2 token
+      const verifyCheck = await verifyMembershipAttestationEd25519({
+        attestationToken: attV2.attestationToken,
+        publicKeyMap: { [TEST_ATTESTATION_KID_V2]: attestKeyV2PublicPem },
+        expectedTelegramId: '720002',
+        nowSec: BASE_NOW_SEC + 2,
+      });
+      expect(verifyCheck.ok).toBe(true);
+
+      // 29e. Preserves active attestation public keys during HMAC/RSA-only rotation via adminProvisionSecrets
+      const ch2 = await adminProvisionSecrets(
+        { action: 'issueChallenge' },
+        { initData: ownerInitData }
+      );
+      const provHmacOnly = await adminProvisionSecrets(
+        {
+          action: 'provisionSecrets',
+          challenge: ch2.challenge,
+          expectedConfigVersion: 2,
+          config: {
+            handoffHmacKeys: { '0': TEST_HANDOFF_SECRET_V0, '1': TEST_HANDOFF_SECRET_V1 },
+            trialRsaPrivateKeyPem: rsaKeyV2PrivatePem,
+            trialRsaKeyId: 'edge-trial-rsa-v2',
+          },
+        },
+        { initData: ownerInitData }
+      );
+      expect(provHmacOnly.activeAttestationKids).toEqual([
+        TEST_ATTESTATION_KID_V1,
+        TEST_ATTESTATION_KID_V2,
+      ]);
+
+      // 29f. Fails closed when TRIAL_ATTESTATION_ED25519_PUBLIC_KEYS_JSON is unconfigured in KV
+      await ctxState.kvStore.set(TRIAL_SECRETS_KV_KEY, {
+        HANDOFF_HMAC_KEYS_JSON: JSON.stringify({ '0': TEST_HANDOFF_SECRET_V0 }),
+        TRIAL_RSA_PRIVATE_KEY_PEM: rsaKeyV1PrivatePem,
+        TRIAL_RSA_KEY_ID: 'edge-trial-rsa-v1',
+      });
+      clearTrialSecretsCache();
+      const missingPubRes = await activateTrial(
+        { membershipAttestation: attV2.attestationToken },
+        {
+          initData: {
+            user: { id: 720003, first_name: 'UnconfiguredAtt' },
+            auth_date: BASE_NOW_SEC + 2,
+            start_param: tok2.token,
+          },
+        }
+      );
+      expect(missingPubRes.ok).toBe(false);
+      expect(missingPubRes.code).toBe('SERVER_UNAVAILABLE');
+      expect(missingPubRes.reason).toBe('EMPTY_ATTESTATION_PUBLIC_KEY_MAP');
+
+      ctxState.rawSqlite.close();
     });
   });
 });

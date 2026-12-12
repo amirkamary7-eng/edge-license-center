@@ -17,6 +17,22 @@ export const HANDOFF_MAX_TTL_SECONDS = 300;
 export const CLOCK_SKEW_TOLERANCE_SECONDS = 60;
 export const TRIAL_DURATION_SECONDS = 259_200; // 72 hours exact / max
 
+export const ATTESTATION_TOKEN_VERSION = 1;
+export const ATTESTATION_TOKEN_TYPE = 'EDGE_CHANNEL_MEMBERSHIP_ATTESTATION';
+export const ATTESTATION_ISSUER = 'edge-license-center-express';
+export const ATTESTATION_AUDIENCE = 'tgcloud:activateTrial';
+export const ATTESTATION_PURPOSE = 'trial_activation';
+export const ATTESTATION_REQUIRED_CHANNEL = '@AMIR_BTC_2024';
+export const ATTESTATION_MAX_TTL_SECONDS = 120;
+export const ATTESTATION_DEFAULT_TTL_SECONDS = 60;
+export const ATTESTATION_CLOCK_SKEW_SECONDS = 30;
+export const ATTESTATION_MAX_PUBLIC_KEYS = 16;
+export const ATTESTATION_MAX_PEM_CHARS = 2048;
+
+const ATTESTATION_KID_REGEX = /^[A-Za-z0-9_.-]{3,64}$/;
+const TELEGRAM_ID_REGEX = /^\d{1,20}$/;
+const HEX_64_LOWER_REGEX = /^[0-9a-f]{64}$/;
+
 const BASE64URL_64_REGEX = /^[A-Za-z0-9_-]{64}$/;
 const BASE64URL_SEGMENT_REGEX = /^[A-Za-z0-9_-]+$/;
 const HEX_14_REGEX = /^[0-9a-f]{14}$/;
@@ -336,13 +352,79 @@ export function serializeCanonicalReceiptPayload(fields) {
   return JSON.stringify(ordered);
 }
 
+export async function validateEd25519SpkiPublicKeyPem(pem) {
+  if (typeof pem !== 'string' || !pem.trim()) {
+    return { ok: false, reason: 'MISSING_ATTESTATION_PUBLIC_KEY' };
+  }
+  const trimmed = pem.trim();
+  if (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i.test(trimmed)) {
+    return { ok: false, reason: 'PRIVATE_KEY_FORBIDDEN_IN_ATTESTATION_PUBLIC_KEY' };
+  }
+  if (
+    !trimmed.startsWith('-----BEGIN PUBLIC KEY-----') ||
+    !trimmed.endsWith('-----END PUBLIC KEY-----')
+  ) {
+    return { ok: false, reason: 'INVALID_ATTESTATION_SPKI_PEM_HEADER' };
+  }
+  if (trimmed.length > ATTESTATION_MAX_PEM_CHARS) {
+    return { ok: false, reason: 'ATTESTATION_PUBLIC_KEY_TOO_LARGE' };
+  }
+
+  try {
+    const spkiBytes = pemToDerBytes(trimmed);
+    const cryptoKey = await crypto.subtle.importKey(
+      'spki',
+      spkiBytes,
+      { name: 'Ed25519' },
+      false,
+      ['verify']
+    );
+    if (!cryptoKey || cryptoKey.algorithm?.name !== 'Ed25519') {
+      return { ok: false, reason: 'INVALID_ATTESTATION_PUBLIC_KEY' };
+    }
+    return { ok: true, normalizedPem: trimmed };
+  } catch {
+    return { ok: false, reason: 'INVALID_ATTESTATION_PUBLIC_KEY' };
+  }
+}
+
+export async function validateAttestationPublicKeyMap(attestationPublicKeyMap) {
+  if (
+    !attestationPublicKeyMap ||
+    typeof attestationPublicKeyMap !== 'object' ||
+    Array.isArray(attestationPublicKeyMap)
+  ) {
+    return { ok: false, reason: 'MISSING_ATTESTATION_PUBLIC_KEY_MAP' };
+  }
+
+  const entries = Object.entries(attestationPublicKeyMap);
+  if (entries.length === 0 || entries.length > ATTESTATION_MAX_PUBLIC_KEYS) {
+    return { ok: false, reason: 'EMPTY_ATTESTATION_PUBLIC_KEY_MAP' };
+  }
+
+  const normalizedMap = {};
+  for (const [kidStr, rawPem] of entries) {
+    const trimmedKid = String(kidStr ?? '').trim();
+    if (!ATTESTATION_KID_REGEX.test(trimmedKid)) {
+      return { ok: false, reason: 'INVALID_ATTESTATION_KEY_ID' };
+    }
+    const check = await validateEd25519SpkiPublicKeyPem(rawPem);
+    if (!check.ok) {
+      return { ok: false, reason: check.reason };
+    }
+    normalizedMap[trimmedKid] = check.normalizedPem;
+  }
+
+  return { ok: true, normalizedMap };
+}
+
 /**
- * Preflight validation of server signing configuration (`handoffKeyMap` and `trialRsaPrivateKeyPem`).
- * Fails closed BEFORE any database write occurs if no valid exact 32-byte (256-bit) HMAC key is configured
- * or if the RSA-2048 PKCS#8 private key PEM cannot be imported by WebCrypto.
+ * Preflight validation of server signing & verification configuration:
+ * (`handoffKeyMap`, `trialRsaPrivateKeyPem`, and `attestationPublicKeyMap`).
+ * Fails closed BEFORE any database write occurs if any required key is missing or invalid.
  */
 export async function validateServerSigningConfig(params) {
-  const { handoffKeyMap, trialRsaPrivateKeyPem } = params ?? {};
+  const { handoffKeyMap, trialRsaPrivateKeyPem, attestationPublicKeyMap } = params ?? {};
   if (!handoffKeyMap || typeof handoffKeyMap !== 'object' || Array.isArray(handoffKeyMap)) {
     return { ok: false, reason: 'MISSING_HANDOFF_KEY_MAP' };
   }
@@ -379,6 +461,11 @@ export async function validateServerSigningConfig(params) {
     );
   } catch {
     return { ok: false, reason: 'INVALID_TRIAL_RSA_PRIVATE_KEY' };
+  }
+
+  const attestationCheck = await validateAttestationPublicKeyMap(attestationPublicKeyMap);
+  if (!attestationCheck.ok) {
+    return { ok: false, reason: attestationCheck.reason };
   }
 
   return { ok: true };
@@ -542,6 +629,322 @@ export async function verifyTrialReceiptRsa2048(params) {
         reason: 'RECEIPT_DEVICE_FINGERPRINT_MISMATCH',
       };
     }
+  }
+
+  return {
+    ok: true,
+    payload,
+  };
+}
+
+/**
+ * Serializes a canonical Channel Membership Attestation payload in deterministic key order.
+ */
+export function serializeCanonicalMembershipAttestationPayload(fields) {
+  const ordered = {
+    v: Number(fields.v ?? ATTESTATION_TOKEN_VERSION),
+    typ: String(fields.typ ?? ATTESTATION_TOKEN_TYPE),
+    kid: String(fields.kid),
+    iss: String(fields.iss ?? ATTESTATION_ISSUER),
+    aud: String(fields.aud ?? ATTESTATION_AUDIENCE),
+    purpose: String(fields.purpose ?? ATTESTATION_PURPOSE),
+    sub: String(fields.sub),
+    ch: String(fields.ch ?? ATTESTATION_REQUIRED_CHANNEL),
+    ownerBypass: Boolean(fields.ownerBypass),
+    iat: Number(fields.iat),
+    exp: Number(fields.exp),
+    jti: String(fields.jti),
+  };
+  return JSON.stringify(ordered);
+}
+
+/**
+ * Signs a detached two-part Ed25519 Channel Membership Attestation (`<payloadB64Url>.<sigB64Url>`).
+ * Used exclusively by the trusted Express backend (and security tests).
+ */
+export async function signMembershipAttestationEd25519(params) {
+  const kid = String(params?.kid ?? '').trim();
+  if (!ATTESTATION_KID_REGEX.test(kid)) {
+    throw new Error('INVALID_ATTESTATION_KEY_ID');
+  }
+  const sub = String(params?.telegramId ?? '').trim();
+  if (!TELEGRAM_ID_REGEX.test(sub)) {
+    throw new Error('INVALID_ATTESTATION_SUBJECT');
+  }
+  const iat = Number(params?.iat);
+  const exp = Number(params?.exp);
+  if (!Number.isInteger(iat) || iat <= 0 || !Number.isInteger(exp) || exp <= iat) {
+    throw new Error('INVALID_ATTESTATION_TIMESTAMPS');
+  }
+  const ch = String(params?.channel ?? ATTESTATION_REQUIRED_CHANNEL);
+  const iss = String(params?.issuer ?? ATTESTATION_ISSUER);
+  const aud = String(params?.audience ?? ATTESTATION_AUDIENCE);
+  const purpose = String(params?.purpose ?? ATTESTATION_PURPOSE);
+
+  let jti;
+  if (params?.jti !== undefined) {
+    jti = String(params.jti).trim().toLowerCase();
+    if (!HEX_64_LOWER_REGEX.test(jti)) {
+      throw new Error('INVALID_ATTESTATION_JTI');
+    }
+  } else {
+    const jtiBytes = new Uint8Array(new ArrayBuffer(32));
+    crypto.getRandomValues(jtiBytes);
+    jti = bytesToHex(jtiBytes);
+  }
+
+  const privateKeyPem = String(params?.privateKeyPem ?? '').trim();
+  if (
+    !privateKeyPem.startsWith('-----BEGIN PRIVATE KEY-----') ||
+    !privateKeyPem.endsWith('-----END PRIVATE KEY-----')
+  ) {
+    throw new Error('INVALID_ATTESTATION_PKCS8_PEM');
+  }
+
+  const pkcs8Bytes = pemToDerBytes(privateKeyPem);
+  const privateKey = await crypto.subtle.importKey(
+    'pkcs8',
+    pkcs8Bytes,
+    { name: 'Ed25519' },
+    false,
+    ['sign']
+  );
+
+  const payloadJson = serializeCanonicalMembershipAttestationPayload({
+    v: params?.version ?? ATTESTATION_TOKEN_VERSION,
+    typ: params?.type ?? ATTESTATION_TOKEN_TYPE,
+    kid,
+    iss,
+    aud,
+    purpose,
+    sub,
+    ch,
+    ownerBypass: Boolean(params?.ownerBypass),
+    iat,
+    exp,
+    jti,
+  });
+
+  const payloadB64Url = bytesToBase64Url(new TextEncoder().encode(payloadJson));
+  const signingInput = new TextEncoder().encode(payloadB64Url);
+  const sigBuf = await crypto.subtle.sign('Ed25519', privateKey, signingInput);
+  const sigBytes = new Uint8Array(sigBuf);
+  if (sigBytes.byteLength !== 64) {
+    throw new Error('INVALID_ED25519_SIGNATURE_LENGTH');
+  }
+
+  return {
+    attestationToken: `${payloadB64Url}.${bytesToBase64Url(sigBytes)}`,
+    payload: JSON.parse(payloadJson),
+  };
+}
+
+/**
+ * Verifies a detached Ed25519 Channel Membership Attestation (`<payloadB64Url>.<sigB64Url>`)
+ * using only public keys configured in KV (`publicKeyMap`). Fails closed on any mismatch or invalidity.
+ */
+export async function verifyMembershipAttestationEd25519(params) {
+  const {
+    attestationToken,
+    publicKeyMap,
+    expectedTelegramId,
+    nowSec,
+    requiredChannel = ATTESTATION_REQUIRED_CHANNEL,
+    expectedIssuer = ATTESTATION_ISSUER,
+    expectedAudience = ATTESTATION_AUDIENCE,
+    expectedPurpose = ATTESTATION_PURPOSE,
+    maxTtlSeconds = ATTESTATION_MAX_TTL_SECONDS,
+    maxFutureSkewSeconds = ATTESTATION_CLOCK_SKEW_SECONDS,
+  } = params ?? {};
+
+  if (typeof attestationToken !== 'string' || !attestationToken.trim()) {
+    return {
+      ok: false,
+      code: 'CHANNEL_MEMBERSHIP_REQUIRED',
+      reason: 'MISSING_MEMBERSHIP_ATTESTATION',
+    };
+  }
+
+  const trimmedToken = attestationToken.trim();
+  if (trimmedToken.length > 4096) {
+    return {
+      ok: false,
+      code: 'CHANNEL_MEMBERSHIP_REQUIRED',
+      reason: 'ATTESTATION_TOO_LARGE',
+    };
+  }
+
+  const parts = trimmedToken.split('.');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    return {
+      ok: false,
+      code: 'CHANNEL_MEMBERSHIP_REQUIRED',
+      reason: 'INVALID_ATTESTATION_FORMAT',
+    };
+  }
+
+  const [payloadB64Url, sigB64Url] = parts;
+  const payloadBytes = base64UrlToBytes(payloadB64Url);
+  const sigBytes = base64UrlToBytes(sigB64Url);
+  if (!payloadBytes || !sigBytes || sigBytes.byteLength !== 64) {
+    return {
+      ok: false,
+      code: 'CHANNEL_MEMBERSHIP_REQUIRED',
+      reason: 'INVALID_ATTESTATION_ENCODING',
+    };
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(new TextDecoder().decode(payloadBytes));
+  } catch {
+    return {
+      ok: false,
+      code: 'CHANNEL_MEMBERSHIP_REQUIRED',
+      reason: 'INVALID_ATTESTATION_JSON',
+    };
+  }
+
+  if (
+    !payload ||
+    typeof payload !== 'object' ||
+    Array.isArray(payload) ||
+    payload.v !== ATTESTATION_TOKEN_VERSION ||
+    payload.typ !== ATTESTATION_TOKEN_TYPE ||
+    typeof payload.kid !== 'string' ||
+    !ATTESTATION_KID_REGEX.test(payload.kid) ||
+    typeof payload.iss !== 'string' ||
+    typeof payload.aud !== 'string' ||
+    typeof payload.purpose !== 'string' ||
+    typeof payload.sub !== 'string' ||
+    !TELEGRAM_ID_REGEX.test(payload.sub) ||
+    typeof payload.ch !== 'string' ||
+    typeof payload.ownerBypass !== 'boolean' ||
+    !Number.isInteger(payload.iat) ||
+    payload.iat <= 0 ||
+    !Number.isInteger(payload.exp) ||
+    payload.exp <= 0 ||
+    typeof payload.jti !== 'string' ||
+    !HEX_64_LOWER_REGEX.test(payload.jti)
+  ) {
+    return {
+      ok: false,
+      code: 'CHANNEL_MEMBERSHIP_REQUIRED',
+      reason: 'INVALID_ATTESTATION_SCHEMA',
+    };
+  }
+
+  const publicKeyPem =
+    publicKeyMap && typeof publicKeyMap === 'object' ? publicKeyMap[payload.kid] : undefined;
+  if (typeof publicKeyPem !== 'string' || !publicKeyPem.trim()) {
+    return {
+      ok: false,
+      code: 'CHANNEL_MEMBERSHIP_REQUIRED',
+      reason: 'UNKNOWN_ATTESTATION_KEY_ID',
+    };
+  }
+
+  const keyValidation = await validateEd25519SpkiPublicKeyPem(publicKeyPem);
+  if (!keyValidation.ok) {
+    return {
+      ok: false,
+      code: 'SERVER_UNAVAILABLE',
+      reason: keyValidation.reason,
+    };
+  }
+
+  let publicKey;
+  try {
+    const spkiBytes = pemToDerBytes(keyValidation.normalizedPem);
+    publicKey = await crypto.subtle.importKey(
+      'spki',
+      spkiBytes,
+      { name: 'Ed25519' },
+      false,
+      ['verify']
+    );
+  } catch {
+    return {
+      ok: false,
+      code: 'SERVER_UNAVAILABLE',
+      reason: 'INVALID_ATTESTATION_PUBLIC_KEY',
+    };
+  }
+
+  const signingInput = new TextEncoder().encode(payloadB64Url);
+  const sigValid = await crypto.subtle.verify('Ed25519', publicKey, sigBytes, signingInput);
+  if (!sigValid) {
+    return {
+      ok: false,
+      code: 'CHANNEL_MEMBERSHIP_REQUIRED',
+      reason: 'INVALID_ATTESTATION_SIGNATURE',
+    };
+  }
+
+  if (!constantTimeEqualAscii(payload.iss, expectedIssuer)) {
+    return {
+      ok: false,
+      code: 'CHANNEL_MEMBERSHIP_REQUIRED',
+      reason: 'ATTESTATION_ISSUER_MISMATCH',
+    };
+  }
+
+  if (!constantTimeEqualAscii(payload.aud, expectedAudience)) {
+    return {
+      ok: false,
+      code: 'CHANNEL_MEMBERSHIP_REQUIRED',
+      reason: 'ATTESTATION_AUDIENCE_MISMATCH',
+    };
+  }
+
+  if (!constantTimeEqualAscii(payload.purpose, expectedPurpose)) {
+    return {
+      ok: false,
+      code: 'CHANNEL_MEMBERSHIP_REQUIRED',
+      reason: 'ATTESTATION_PURPOSE_MISMATCH',
+    };
+  }
+
+  if (!constantTimeEqualAscii(payload.ch, requiredChannel)) {
+    return {
+      ok: false,
+      code: 'CHANNEL_MEMBERSHIP_REQUIRED',
+      reason: 'ATTESTATION_CHANNEL_MISMATCH',
+    };
+  }
+
+  const normalizedExpectedSub = String(expectedTelegramId ?? '').trim();
+  if (!TELEGRAM_ID_REGEX.test(normalizedExpectedSub) || !constantTimeEqualAscii(payload.sub, normalizedExpectedSub)) {
+    return {
+      ok: false,
+      code: 'CHANNEL_MEMBERSHIP_REQUIRED',
+      reason: 'ATTESTATION_SUBJECT_MISMATCH',
+    };
+  }
+
+  const ttl = payload.exp - payload.iat;
+  if (ttl <= 0 || ttl > maxTtlSeconds) {
+    return {
+      ok: false,
+      code: 'CHANNEL_MEMBERSHIP_REQUIRED',
+      reason: 'ATTESTATION_TTL_EXCEEDS_MAX',
+    };
+  }
+
+  if (payload.iat > nowSec + maxFutureSkewSeconds) {
+    return {
+      ok: false,
+      code: 'CHANNEL_MEMBERSHIP_REQUIRED',
+      reason: 'ATTESTATION_FUTURE_DATED',
+    };
+  }
+
+  if (nowSec >= payload.exp) {
+    return {
+      ok: false,
+      code: 'CHANNEL_MEMBERSHIP_REQUIRED',
+      reason: 'ATTESTATION_EXPIRED',
+    };
   }
 
   return {

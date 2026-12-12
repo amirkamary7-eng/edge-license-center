@@ -1,10 +1,10 @@
 import { spawn } from 'child_process';
+import crypto from 'crypto';
 import fs from 'fs';
 import http from 'http';
 import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
-import worker, { resetWorkerRateLimiterForTests } from '../cloudflare-worker/src/index';
 import { createApiApp } from '../src/server/app';
 import { loadEnv } from '../src/server/config/env';
 import { openDatabase } from '../src/server/db/connection';
@@ -37,7 +37,7 @@ function runChildScript(scriptCode: string, envVars: Record<string, string>): Pr
   });
 }
 
-describe('Phase 1.4 Independent Audit — Multi-Process SQLite Leases, Non-Owner Protection & Full Worker-to-Backend Valid License E2E', () => {
+describe('Phase 1.4 Independent Audit — Multi-Process SQLite Leases, Non-Owner Protection & Gateway HMAC License E2E', () => {
   const cleanups: Array<() => Promise<void> | void> = [];
 
   afterEach(async () => {
@@ -45,7 +45,6 @@ describe('Phase 1.4 Independent Audit — Multi-Process SQLite Leases, Non-Owner
       const fn = cleanups.pop()!;
       await fn();
     }
-    resetWorkerRateLimiterForTests();
   });
 
   it('enforces non-owner lease protection, automatic stale-lock crash recovery, and zero interference with API idempotency records', () => {
@@ -200,7 +199,7 @@ describe('Phase 1.4 Independent Audit — Multi-Process SQLite Leases, Non-Owner
     }
   });
 
-  it('validates full Android -> Cloudflare Worker -> HMAC-SHA256 -> Backend Gateway -> RSA License path and persists across server restart', async () => {
+  it('validates HMAC-SHA256 -> Backend Gateway -> RSA License path and persists across server restart', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'edge-p14-e2e-'));
     const dbPath = path.join(tmpDir, 'persistent.sqlite');
     cleanups.push(() => {
@@ -268,13 +267,6 @@ describe('Phase 1.4 Independent Audit — Multi-Process SQLite Leases, Non-Owner
       requireConfirmedPayment: false,
     });
 
-    const workerEnv = {
-      ORIGIN_API_URL: srv1.baseUrl,
-      GATEWAY_SHARED_SECRET: gatewaySecret,
-      GATEWAY_PHASE: 'PHASE_1_STAGING_DRY_RUN',
-      RATE_LIMIT_MAX_PER_MIN: '60',
-    };
-
     const reqBody = JSON.stringify({
       licenseKey: issued.license.license_key,
       deviceFingerprint: 'android-pixel9-fp-e2e-001',
@@ -283,14 +275,26 @@ describe('Phase 1.4 Independent Audit — Multi-Process SQLite Leases, Non-Owner
       appVersion: '2.1.0',
     });
 
-    const res1 = await worker.fetch(
-      new Request('https://gateway-staging.edge.example/v1/license/validate', {
+    const signedGatewayFetch = (baseUrl: string) => {
+      const ts = String(Math.floor(Date.now() / 1000));
+      const sig = crypto
+        .createHmac('sha256', gatewaySecret)
+        .update(`${ts}.${reqBody}`)
+        .digest('hex');
+      return fetch(`${baseUrl}/api/v1/gateway/validate`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.50' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Edge-Gateway-Secret': gatewaySecret,
+          'X-Edge-Timestamp': ts,
+          'X-Edge-Signature': sig,
+          'X-Forwarded-Client-IP': '203.0.113.50',
+        },
         body: reqBody,
-      }),
-      workerEnv
-    );
+      });
+    };
+
+    const res1 = await signedGatewayFetch(srv1.baseUrl);
     expect(res1.status).toBe(200);
     const json1 = (await res1.json()) as {
       valid: boolean;
@@ -313,14 +317,7 @@ describe('Phase 1.4 Independent Audit — Multi-Process SQLite Leases, Non-Owner
       .get(superAdminTgId) as { cnt: number };
     expect(adminCount.cnt).toBe(1);
 
-    const res2 = await worker.fetch(
-      new Request('https://gateway-staging.edge.example/v1/license/validate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.50' },
-        body: reqBody,
-      }),
-      { ...workerEnv, ORIGIN_API_URL: srv2.baseUrl }
-    );
+    const res2 = await signedGatewayFetch(srv2.baseUrl);
     expect(res2.status).toBe(200);
     const json2 = (await res2.json()) as { valid: boolean; signatureValid: boolean };
     expect(json2.valid).toBe(true);

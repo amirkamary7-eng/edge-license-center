@@ -20,6 +20,7 @@ export interface NonSensitiveConfigStatus {
   configVersion: number;
   activeHmacKids: string[];
   trialRsaKeyId: string | null;
+  activeAttestationKids?: string[];
   updatedAt: string | null;
   updatedByTelegramId: string | null;
 }
@@ -40,6 +41,7 @@ export interface ProvisionSecretsRequest {
     handoffHmacKeys: Record<string, string>;
     trialRsaPrivateKeyPem: string;
     trialRsaKeyId: string;
+    attestationEd25519PublicKeys?: Record<string, string>;
   };
 }
 
@@ -49,6 +51,7 @@ export interface ProvisionSecretsResponse {
   ownerTelegramId: string;
   activeHmacKids: string[];
   trialRsaKeyId: string;
+  activeAttestationKids?: string[];
   configVersion: number;
   updatedAt: string;
   cacheInvalidation: {
@@ -170,14 +173,33 @@ export function issueProvisioningChallenge(): Promise<IssueChallengeResponse> {
 export function submitSecretProvisioning(
   request: ProvisionSecretsRequest
 ): Promise<ProvisionSecretsResponse> {
+  const configPayload: Record<string, unknown> = {
+    handoffHmacKeys: request.config.handoffHmacKeys,
+    trialRsaPrivateKeyPem: request.config.trialRsaPrivateKeyPem,
+    trialRsaKeyId: request.config.trialRsaKeyId.trim(),
+  };
+
+  if (
+    request.config.attestationEd25519PublicKeys &&
+    Object.keys(request.config.attestationEd25519PublicKeys).length > 0
+  ) {
+    const normalizedAttMap: Record<string, string> = {};
+    for (const [kid, pem] of Object.entries(request.config.attestationEd25519PublicKeys)) {
+      const trimmedKid = kid.trim();
+      const trimmedPem = pem.trim();
+      if (trimmedKid && trimmedPem) {
+        normalizedAttMap[trimmedKid] = trimmedPem;
+      }
+    }
+    if (Object.keys(normalizedAttMap).length > 0) {
+      configPayload.attestationEd25519PublicKeys = normalizedAttMap;
+    }
+  }
+
   const payload: Record<string, unknown> = {
     action: 'provisionSecrets',
     challenge: request.challenge.trim().toLowerCase(),
-    config: {
-      handoffHmacKeys: request.config.handoffHmacKeys,
-      trialRsaPrivateKeyPem: request.config.trialRsaPrivateKeyPem,
-      trialRsaKeyId: request.config.trialRsaKeyId.trim(),
-    },
+    config: configPayload,
   };
 
   if (request.expectedConfigVersion !== undefined) {

@@ -31,7 +31,15 @@ describe('Express API Integration Suite (Auth, Orders, Anti-Replay, Bot Webhook,
       ALLOW_PHASE0_PREVIEW_SESSION: 'false',
     });
 
-    const app = createApiApp({ db, env });
+    const app = createApiApp({
+      db,
+      env,
+      botClient: {
+        sendMessage: async () => ({ ok: true }),
+        answerCallbackQuery: async () => ({ ok: true }),
+        getChatMember: async () => ({ ok: true, status: 'member' }),
+      },
+    });
     server = http.createServer(app);
     await new Promise<void>((resolve) => {
       server.listen(0, '127.0.0.1', () => resolve());
@@ -133,15 +141,27 @@ describe('Express API Integration Suite (Auth, Orders, Anti-Replay, Bot Webhook,
     expect(dashBody.summary.totalUsers).toBeGreaterThanOrEqual(2);
   });
 
-  it('protects Telegram Bot webhook and Cloudflare Worker gateway endpoints with shared secrets', async () => {
-    const badWebhook = await fetch(`${baseUrl}/api/v1/bot/webhook`, {
+  it('decommissions legacy Telegram Bot webhook (410) and protects Bot V2 webhook and gateway endpoints with shared secrets', async () => {
+    const legacyWebhook = await fetch(`${baseUrl}/api/v1/bot/webhook`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Telegram-Bot-Api-Secret-Token': testWebhookSecret,
+      },
+      body: JSON.stringify({ update_id: 1 }),
+    });
+    expect(legacyWebhook.status).toBe(410);
+    const legacyJson = (await legacyWebhook.json()) as { error: string };
+    expect(legacyJson.error).toBe('LEGACY_BOT_WEBHOOK_DECOMMISSIONED');
+
+    const badWebhook = await fetch(`${baseUrl}/api/v1/bot/v2/webhook`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Telegram-Bot-Api-Secret-Token': 'wrong' },
       body: JSON.stringify({ update_id: 1 }),
     });
     expect(badWebhook.status).toBe(401);
 
-    const goodWebhook = await fetch(`${baseUrl}/api/v1/bot/webhook`, {
+    const goodWebhook = await fetch(`${baseUrl}/api/v1/bot/v2/webhook`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -160,7 +180,7 @@ describe('Express API Integration Suite (Auth, Orders, Anti-Replay, Bot Webhook,
     expect(goodWebhook.status).toBe(200);
     const botJson = (await goodWebhook.json()) as { ok: boolean; reply: { text: string } };
     expect(botJson.ok).toBe(true);
-    expect(botJson.reply.text).toContain('@EDGE_LicenceBot');
+    expect(botJson.reply.text).toContain('EDGE LICENSE CENTER');
 
     const badGateway = await fetch(`${baseUrl}/api/v1/gateway/validate`, {
       method: 'POST',

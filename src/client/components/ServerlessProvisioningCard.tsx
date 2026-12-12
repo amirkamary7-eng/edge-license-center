@@ -49,11 +49,15 @@ export function ServerlessProvisioningCard({ locale }: ServerlessProvisioningCar
   const [hmacSlots, setHmacSlots] = useState<HmacSlotInput[]>([createEmptySlot('0')]);
   const [trialRsaKeyId, setTrialRsaKeyId] = useState('');
   const [trialRsaPrivateKeyPem, setTrialRsaPrivateKeyPem] = useState('');
+  const [attestationKeyId, setAttestationKeyId] = useState('');
+  const [attestationPublicKeyPem, setAttestationPublicKeyPem] = useState('');
 
   const clearSecretInputsFromMemory = () => {
     setHmacSlots([createEmptySlot('0')]);
     setTrialRsaPrivateKeyPem('');
     setTrialRsaKeyId('');
+    setAttestationKeyId('');
+    setAttestationPublicKeyPem('');
   };
 
   // Wipe in-memory secrets immediately on component unmount
@@ -62,6 +66,8 @@ export function ServerlessProvisioningCard({ locale }: ServerlessProvisioningCar
       setHmacSlots([]);
       setTrialRsaPrivateKeyPem('');
       setTrialRsaKeyId('');
+      setAttestationKeyId('');
+      setAttestationPublicKeyPem('');
     };
   }, []);
 
@@ -155,6 +161,21 @@ export function ServerlessProvisioningCard({ locale }: ServerlessProvisioningCar
       return;
     }
 
+    const cleanAttKid = attestationKeyId.trim();
+    const cleanAttPubPem = attestationPublicKeyPem.trim();
+    let attestationEd25519PublicKeys: Record<string, string> | undefined;
+    if (cleanAttKid || cleanAttPubPem) {
+      if (!cleanAttKid || !cleanAttPubPem) {
+        setStatusError('Both Attestation Key ID and Ed25519 SPKI Public Key PEM must be provided together.');
+        return;
+      }
+      if (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i.test(cleanAttPubPem)) {
+        setStatusError('Private keys are forbidden in the Ed25519 Attestation Public Key field.');
+        return;
+      }
+      attestationEd25519PublicKeys = { [cleanAttKid]: cleanAttPubPem };
+    }
+
     const payloadChallenge = challengeData.challenge;
     const expectedVersion = configStatus?.configVersion;
     const payloadRsaKeyId = trialRsaKeyId.trim();
@@ -169,6 +190,7 @@ export function ServerlessProvisioningCard({ locale }: ServerlessProvisioningCar
           handoffHmacKeys,
           trialRsaPrivateKeyPem: payloadRsaPem,
           trialRsaKeyId: payloadRsaKeyId,
+          ...(attestationEd25519PublicKeys ? { attestationEd25519PublicKeys } : {}),
         },
       });
       setLastProvisionResult(res);
@@ -177,6 +199,7 @@ export function ServerlessProvisioningCard({ locale }: ServerlessProvisioningCar
         configVersion: res.configVersion,
         activeHmacKids: res.activeHmacKids,
         trialRsaKeyId: res.trialRsaKeyId,
+        activeAttestationKids: res.activeAttestationKids,
         updatedAt: res.updatedAt,
         updatedByTelegramId: res.ownerTelegramId,
       });
@@ -282,6 +305,14 @@ export function ServerlessProvisioningCard({ locale }: ServerlessProvisioningCar
             <div>
               <span className="text-[#9CA3AF]">RSA Key ID: </span>
               <span className="text-[#F3F4F6]">{configStatus.trialRsaKeyId ?? 'unset'}</span>
+            </div>
+            <div>
+              <span className="text-[#9CA3AF]">Attestation KIDs: </span>
+              <span className="text-[#2DD4BF]">
+                {configStatus.activeAttestationKids && configStatus.activeAttestationKids.length > 0
+                  ? configStatus.activeAttestationKids.join(', ')
+                  : 'unset'}
+              </span>
             </div>
             <div>
               <span className="text-[#9CA3AF]">Updated At: </span>
@@ -432,6 +463,41 @@ export function ServerlessProvisioningCard({ locale }: ServerlessProvisioningCar
             placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----"
             className="w-full px-3 py-2 rounded-lg bg-[#07090F] border border-[#1F2C47] text-xs font-mono text-[#F3F4F6]"
           />
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="space-y-1">
+            <label className="text-xs text-[#9CA3AF]" htmlFor="attestationKeyIdInput">
+              Ed25519 Attestation Key ID (Optional if preserving KV)
+            </label>
+            <input
+              id="attestationKeyIdInput"
+              type="text"
+              dir="ltr"
+              autoComplete="off"
+              spellCheck={false}
+              value={attestationKeyId}
+              onChange={(e) => setAttestationKeyId(e.target.value)}
+              placeholder="edge-attest-ed25519-v1"
+              className="w-full px-3 py-2 rounded-lg bg-[#07090F] border border-[#1F2C47] text-xs font-mono text-[#F3F4F6]"
+            />
+          </div>
+          <div className="space-y-1">
+            <label className="text-xs text-[#9CA3AF]" htmlFor="attestationPublicKeyPemInput">
+              Ed25519 SPKI Public Key PEM (Public Key Only — No Private Key)
+            </label>
+            <textarea
+              id="attestationPublicKeyPemInput"
+              rows={3}
+              dir="ltr"
+              autoComplete="off"
+              spellCheck={false}
+              value={attestationPublicKeyPem}
+              onChange={(e) => setAttestationPublicKeyPem(e.target.value)}
+              placeholder="-----BEGIN PUBLIC KEY-----&#10;...&#10;-----END PUBLIC KEY-----"
+              className="w-full px-3 py-2 rounded-lg bg-[#07090F] border border-[#1F2C47] text-xs font-mono text-[#F3F4F6]"
+            />
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center justify-end gap-2">

@@ -3,10 +3,17 @@ import { apiClient, type PublicConfigResponse } from './client/api';
 import { AccountSettingsView } from './client/components/AccountSettingsView';
 import { DevicesManagementView } from './client/components/DevicesManagementView';
 import { HomeDashboardView } from './client/components/HomeDashboardView';
-import { AppShell, LanguageOnboardingView, SecondaryRouteShellView } from './client/components/shell';
+import {
+  AppShell,
+  ChannelMembershipGateView,
+  type ClientChannelGateState,
+  LanguageOnboardingView,
+  SecondaryRouteShellView,
+} from './client/components/shell';
 import { SubscriptionCarouselView } from './client/components/SubscriptionCarouselView';
 import { SupportCenterView } from './client/components/SupportCenterView';
 import { SkeletonBlock, StateBlock } from './client/components/ui';
+import { TELEGRAM_BOT_USERNAME } from './shared/constants';
 import { getShellDictionary } from './client/i18n/dictionaries';
 import {
   applyDocumentLocale,
@@ -20,6 +27,7 @@ import {
   detectTelegramRuntime,
   initTelegramWebApp,
   triggerHaptic,
+  type TelegramRuntimeSnapshot,
 } from './client/telegram/webAppBridge';
 import {
   applyDocumentTheme,
@@ -74,7 +82,11 @@ function resolveSecondaryTitle(
   }
 }
 
-export default function App() {
+export interface AppProps {
+  runtimeOverride?: TelegramRuntimeSnapshot;
+}
+
+export default function App({ runtimeOverride }: AppProps) {
   // First-launch requirement (Phase 1.8.3.1):
   // `null` means no valid stored locale exists -> render explicit English / فارسی selector.
   const [selectedLocale, setSelectedLocale] = useState<AppLocale | null>(() =>
@@ -102,7 +114,18 @@ export default function App() {
   );
   const [loadingWorkspace, setLoadingWorkspace] = useState<boolean>(false);
 
-  const runtime = useMemo(() => detectTelegramRuntime(), []);
+  const runtime = useMemo(
+    () => runtimeOverride ?? detectTelegramRuntime(),
+    [runtimeOverride]
+  );
+  const [gateStatus, setGateStatus] = useState<ClientChannelGateState>(() =>
+    runtime.hasInitData ? 'checking' : 'verified_member'
+  );
+  const [verifyingGate, setVerifyingGate] = useState<boolean>(false);
+  const [verifyFeedback, setVerifyFeedback] = useState<'none' | 'still_not_member' | 'unavailable'>(
+    'none'
+  );
+
   const {
     activeTab,
     activeSecondary,
@@ -112,7 +135,9 @@ export default function App() {
     goBack,
   } = useNavigation({
     initialStartParam: runtime.startParam,
-    backButtonDisabled: selectedLocale === null,
+    backButtonDisabled:
+      selectedLocale === null ||
+      (runtime.hasInitData && gateStatus !== 'verified_member'),
   });
 
   // Apply lang + RTL/LTR direction whenever a valid locale is active
@@ -180,6 +205,26 @@ export default function App() {
       ]);
 
       if (cfgRes.status === 'fulfilled') setPublicConfig(cfgRes.value);
+
+      const rejectedReasons = [ordRes, payRes, licRes, tktRes, noteRes]
+        .filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+        .map((r) => (r.reason as { code?: string } | undefined)?.code);
+
+      if (rejectedReasons.includes('CHANNEL_MEMBERSHIP_REQUIRED')) {
+        setGateStatus('not_member');
+        setOrders([]);
+        setPayments([]);
+        setLicenses([]);
+        setSubscriptions([]);
+        setTickets([]);
+        setNotifications([]);
+        return;
+      }
+      if (rejectedReasons.includes('CHANNEL_VERIFICATION_UNAVAILABLE')) {
+        setGateStatus('verification_unavailable');
+        return;
+      }
+
       if (ordRes.status === 'fulfilled') setOrders(ordRes.value.orders);
       if (payRes.status === 'fulfilled') setPayments(payRes.value.payments);
       if (licRes.status === 'fulfilled') {
@@ -204,20 +249,35 @@ export default function App() {
       setSession(null);
       setSessionError(false);
       setLoadingSession(false);
+      setGateStatus('verified_member');
       await refreshWorkspaceData(false);
       return;
     }
 
     setLoadingSession(true);
     setSessionError(false);
+    setGateStatus('checking');
+    setVerifyFeedback('none');
     try {
       await apiClient.exchangeTelegramSession();
       const verified = await apiClient.getSession();
       setSession(verified);
-      await refreshWorkspaceData(Boolean(verified.authenticated));
+
+      const serverStatus = verified.channelMembership?.status ?? 'verification_unavailable';
+      if (serverStatus === 'member') {
+        setGateStatus('verified_member');
+        await refreshWorkspaceData(Boolean(verified.authenticated));
+      } else if (serverStatus === 'non_member') {
+        setGateStatus('not_member');
+        await refreshWorkspaceData(false);
+      } else {
+        setGateStatus('verification_unavailable');
+        await refreshWorkspaceData(false);
+      }
     } catch {
       setSession(null);
       setSessionError(true);
+      setGateStatus('verification_unavailable');
       await refreshWorkspaceData(false);
     } finally {
       setLoadingSession(false);
@@ -227,6 +287,38 @@ export default function App() {
   useEffect(() => {
     void hydrateSession();
   }, [hydrateSession]);
+
+  const handleVerifyMembership = useCallback(async () => {
+    if (!runtime.hasInitData || verifyingGate) return;
+    setVerifyingGate(true);
+    try {
+      const result = await apiClient.verifyChannelMembership();
+      if (result.status === 'member') {
+        triggerHaptic('success');
+        setVerifyFeedback('none');
+        setGateStatus('verified_member');
+        const refreshed = await apiClient.getSession().catch(() => null);
+        if (refreshed) {
+          setSession(refreshed);
+        }
+        await refreshWorkspaceData(true);
+      } else if (result.status === 'non_member') {
+        triggerHaptic('warning');
+        setGateStatus('not_member');
+        setVerifyFeedback('still_not_member');
+      } else {
+        triggerHaptic('error');
+        setGateStatus('verification_unavailable');
+        setVerifyFeedback('unavailable');
+      }
+    } catch {
+      triggerHaptic('error');
+      setGateStatus('verification_unavailable');
+      setVerifyFeedback('unavailable');
+    } finally {
+      setVerifyingGate(false);
+    }
+  }, [runtime.hasInitData, verifyingGate, refreshWorkspaceData]);
 
   const handleLocaleChange = useCallback((next: AppLocale) => {
     triggerHaptic('selection');
@@ -291,6 +383,86 @@ export default function App() {
     () => countUnreadNotifications(notifications, acknowledgedNotificationIds),
     [notifications, acknowledgedNotificationIds]
   );
+
+  // Server-authoritative fail-closed checks BEFORE onboarding, deep links, Trial, Pairing, or AppShell
+  if (runtime.hasInitData && isOffline && !session) {
+    const offlineDict = getShellDictionary(selectedLocale ?? 'fa');
+    return (
+      <div className="edge-viewport bg-[#F5F7FB] dark:bg-[#03060B] px-5 py-10 flex items-center justify-center">
+        <div className="w-full max-w-md">
+          <StateBlock
+            kind="offline"
+            title={offlineDict.common.offlineTitle}
+            description={offlineDict.common.offlineDescription}
+            actionLabel={offlineDict.common.retry}
+            onAction={() => void hydrateSession()}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  if (runtime.hasInitData && sessionError) {
+    const errDict = getShellDictionary(selectedLocale ?? 'fa');
+    return (
+      <div className="edge-viewport bg-[#F5F7FB] dark:bg-[#03060B] px-5 py-10 flex items-center justify-center">
+        <div className="w-full max-w-md">
+          <StateBlock
+            kind="error"
+            title={errDict.common.errorTitle}
+            description={errDict.common.errorDescription}
+            actionLabel={errDict.common.retry}
+            onAction={() => void hydrateSession()}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  if (runtime.hasInitData && (loadingSession || gateStatus !== 'verified_member')) {
+    const effectiveGateState: Exclude<ClientChannelGateState, 'verified_member'> =
+      loadingSession || gateStatus === 'checking' || gateStatus === 'verified_member'
+        ? 'checking'
+        : gateStatus;
+    return (
+      <ChannelMembershipGateView
+        state={effectiveGateState}
+        locale={selectedLocale}
+        verifying={verifyingGate}
+        feedbackKind={verifyFeedback}
+        onVerifyMembership={() => void handleVerifyMembership()}
+        onSelectLocale={handleLocaleChange}
+      />
+    );
+  }
+
+  if (runtime.mode === 'browser_unauthenticated') {
+    const lockDict = getShellDictionary(selectedLocale ?? 'fa');
+    return (
+      <div
+        data-testid="telegram-only-lock"
+        className="edge-viewport bg-[#F5F7FB] dark:bg-[#03060B] px-5 py-10 flex items-center justify-center"
+      >
+        <div className="w-full max-w-md">
+          <StateBlock
+            kind="unauthorized"
+            title={lockDict.common.telegramOnlyTitle}
+            description={lockDict.common.telegramOnlyDescription}
+            secondaryAction={
+              <a
+                href={`https://t.me/${TELEGRAM_BOT_USERNAME}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center justify-center gap-2 min-h-[44px] px-5 py-2.5 rounded-xl text-sm font-semibold bg-[var(--edge-gold)] text-[#03060B] hover:brightness-110 transition-[filter,transform] active:scale-[0.98]"
+              >
+                {lockDict.common.openInTelegram}
+              </a>
+            }
+          />
+        </div>
+      </div>
+    );
+  }
 
   // First-launch explicit language selection screen (skipped on subsequent launches)
   if (selectedLocale === null) {
@@ -360,7 +532,7 @@ export default function App() {
       );
     }
 
-    if (sessionError && runtime.hasInitData && !activeSecondary) {
+    if (sessionError && runtime.hasInitData) {
       return (
         <StateBlock
           kind="error"

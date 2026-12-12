@@ -30,10 +30,12 @@
 import { db as defaultSdkDb, kv as defaultSdkKv } from 'sdk';
 import { and, eq, or } from 'sdk/db';
 import {
+  ATTESTATION_REQUIRED_CHANNEL,
   TRIAL_DURATION_SECONDS,
   signTrialReceiptRsa2048,
   validateServerSigningConfig,
   verifyCompactHandoffToken,
+  verifyMembershipAttestationEd25519,
 } from '../lib/trialCrypto.js';
 import {
   auditLogs,
@@ -46,6 +48,10 @@ import {
 export const TRIAL_SECRETS_KV_KEY = 'secrets:trial_config';
 export const TRIAL_SECRETS_CACHE_TTL_MS = 60_000; // 60-second bounded isolate cache TTL
 export const TRIAL_SECRETS_REFRESH_COOLDOWN_MS = 10_000; // 10-second minimum cooldown between consistent KV refreshes
+export const TRIAL_INIT_DATA_AUTH_DATE_MAX_AGE_SECONDS = 300; // 5-minute Mini App initData freshness window
+export const TRIAL_INIT_DATA_AUTH_DATE_MAX_FUTURE_SKEW_SECONDS = 30; // Max 30s future skew on auth_date
+export const TRIAL_HANDOFF_NONCE_SCOPE = 'trial_handoff';
+export const TRIAL_ATTESTATION_NONCE_SCOPE = 'trial_membership_attestation';
 
 let cachedKvSecretEntry = null;
 let lastConsistentRefreshAtMs = 0;
@@ -59,6 +65,7 @@ export function clearTrialSecretsCache() {
 
 function parseSecretRecord(rawRecord) {
   let handoffKeyMap = {};
+  let attestationPublicKeyMap = {};
 
   if (rawRecord?.HANDOFF_HMAC_KEYS_JSON) {
     try {
@@ -76,8 +83,23 @@ function parseSecretRecord(rawRecord) {
     handoffKeyMap = { '0': rawRecord.HANDOFF_SIGNING_SECRET };
   }
 
+  if (rawRecord?.TRIAL_ATTESTATION_ED25519_PUBLIC_KEYS_JSON) {
+    try {
+      const parsedAtt =
+        typeof rawRecord.TRIAL_ATTESTATION_ED25519_PUBLIC_KEYS_JSON === 'string'
+          ? JSON.parse(rawRecord.TRIAL_ATTESTATION_ED25519_PUBLIC_KEYS_JSON)
+          : rawRecord.TRIAL_ATTESTATION_ED25519_PUBLIC_KEYS_JSON;
+      if (parsedAtt && typeof parsedAtt === 'object' && !Array.isArray(parsedAtt)) {
+        attestationPublicKeyMap = parsedAtt;
+      }
+    } catch {
+      attestationPublicKeyMap = {};
+    }
+  }
+
   return {
     handoffKeyMap,
+    attestationPublicKeyMap,
     trialRsaPrivateKeyPem:
       typeof rawRecord?.TRIAL_RSA_PRIVATE_KEY_PEM === 'string'
         ? rawRecord.TRIAL_RSA_PRIVATE_KEY_PEM
@@ -163,6 +185,7 @@ async function resolveRuntimeSecrets(kvClient, nowMs, forceConsistentRefresh = f
         cachedKvSecretEntry = null;
         return {
           handoffKeyMap: {},
+          attestationPublicKeyMap: {},
           trialRsaPrivateKeyPem: '',
           trialRsaKeyId: 'edge-trial-rsa-v1',
           fromCache: false,
@@ -171,6 +194,7 @@ async function resolveRuntimeSecrets(kvClient, nowMs, forceConsistentRefresh = f
       }
       return {
         handoffKeyMap: {},
+        attestationPublicKeyMap: {},
         trialRsaPrivateKeyPem: '',
         trialRsaKeyId: 'edge-trial-rsa-v1',
         fromCache: false,
@@ -190,6 +214,7 @@ async function resolveRuntimeSecrets(kvClient, nowMs, forceConsistentRefresh = f
 
   return {
     handoffKeyMap: {},
+    attestationPublicKeyMap: {},
     trialRsaPrivateKeyPem: '',
     trialRsaKeyId: 'edge-trial-rsa-v1',
     fromCache: false,
@@ -281,7 +306,7 @@ export default async function activateTrial(input = {}, ctx = {}) {
   const nowSec = Math.floor(nowMs / 1000);
   const nowIso = new Date(nowSec * 1000).toISOString();
 
-  // 1. Verify authentic Telegram Mini App user context (`ctx.initData`)
+  // 1. Verify authentic Telegram Mini App user context (`ctx.initData`) — ZERO DB writes on failure
   const tgUser = ctx?.initData?.user;
   if (
     !tgUser ||
@@ -291,26 +316,65 @@ export default async function activateTrial(input = {}, ctx = {}) {
     return {
       ok: false,
       code: 'USER_AUTHENTICATION_REQUIRED',
+      reason: 'MISSING_INIT_DATA_USER',
       message: 'Telegram Mini App authentication (initData) is required.',
     };
   }
 
   const telegramId = String(tgUser.id).trim();
+  if (!/^\d{1,20}$/.test(telegramId)) {
+    return {
+      ok: false,
+      code: 'USER_AUTHENTICATION_REQUIRED',
+      reason: 'INVALID_TELEGRAM_USER_ID',
+      message: 'Invalid Telegram user identity in initData.',
+    };
+  }
+
+  // 2. Enforce strict `ctx.initData.auth_date` freshness — ZERO DB writes on failure
+  const rawAuthDate = ctx?.initData?.auth_date;
+  const authDateSec =
+    typeof rawAuthDate === 'number'
+      ? rawAuthDate
+      : typeof rawAuthDate === 'string' && /^\d+$/.test(rawAuthDate.trim())
+        ? Number(rawAuthDate.trim())
+        : Number.NaN;
+
+  if (!Number.isInteger(authDateSec) || authDateSec <= 0) {
+    return {
+      ok: false,
+      code: 'AUTH_DATE_INVALID',
+      reason: 'MISSING_OR_MALFORMED_AUTH_DATE',
+      message: 'Mini App initData.auth_date is missing or invalid.',
+    };
+  }
+
+  if (authDateSec > nowSec + TRIAL_INIT_DATA_AUTH_DATE_MAX_FUTURE_SKEW_SECONDS) {
+    return {
+      ok: false,
+      code: 'AUTH_DATE_FUTURE',
+      reason: 'AUTH_DATE_IN_FUTURE',
+      message: 'Mini App initData.auth_date is in the future.',
+    };
+  }
+
+  if (nowSec - authDateSec > TRIAL_INIT_DATA_AUTH_DATE_MAX_AGE_SECONDS) {
+    return {
+      ok: false,
+      code: 'AUTH_DATE_EXPIRED',
+      reason: 'INIT_DATA_SESSION_EXPIRED',
+      message: 'Mini App session (auth_date) has expired; reopen the Mini App.',
+    };
+  }
+
   const startParam = ctx?.initData?.start_param;
 
   // Never trust an unverified input parameter if it contradicts or replaces `ctx.initData.start_param`
   if (typeof startParam !== 'string' || !startParam.trim()) {
-    await safeRecordAudit(dbClient, {
-      actorType: 'user',
-      actorId: telegramId,
-      action: 'TRIAL_REJECTED_MISSING_START_PARAM',
-      entityType: 'trial_handoff',
-      entityId: telegramId,
-      createdAt: nowIso,
-    });
     return {
       ok: false,
       code: 'DEVICE_AUTHENTICATION_FAILED',
+      reason: 'MISSING_START_PARAM',
       message: 'Missing signed device handoff challenge in Mini App start_param.',
     };
   }
@@ -321,38 +385,36 @@ export default async function activateTrial(input = {}, ctx = {}) {
     input.startParam !== undefined &&
     input.startParam !== startParam
   ) {
-    await safeRecordAudit(dbClient, {
-      actorType: 'user',
-      actorId: telegramId,
-      action: 'TRIAL_REJECTED_START_PARAM_MISMATCH',
-      entityType: 'trial_handoff',
-      entityId: telegramId,
-      createdAt: nowIso,
-    });
     return {
       ok: false,
       code: 'DEVICE_AUTHENTICATION_FAILED',
+      reason: 'START_PARAM_MISMATCH',
       message: 'Mini App start_param mismatch.',
     };
   }
 
-  // 2. Load and cryptographically pre-validate runtime secrets BEFORE any database writes (fail-closed)
+  // 3. Require membership attestation input BEFORE any DB writes or KV secret mutations
+  const rawMembershipAttestation =
+    input && typeof input === 'object' ? input.membershipAttestation : undefined;
+  if (typeof rawMembershipAttestation !== 'string' || !rawMembershipAttestation.trim()) {
+    return {
+      ok: false,
+      code: 'CHANNEL_MEMBERSHIP_REQUIRED',
+      reason: 'MISSING_MEMBERSHIP_ATTESTATION',
+      channel: ATTESTATION_REQUIRED_CHANNEL,
+      message: `Membership in ${ATTESTATION_REQUIRED_CHANNEL} is required to activate the Trial.`,
+    };
+  }
+
+  // 4. Load and cryptographically pre-validate runtime keys BEFORE any database writes (fail-closed)
   let secrets = await resolveRuntimeSecrets(kvClient, nowMs, false);
   let keyConfigCheck = await validateServerSigningConfig({
     handoffKeyMap: secrets.handoffKeyMap,
     trialRsaPrivateKeyPem: secrets.trialRsaPrivateKeyPem,
+    attestationPublicKeyMap: secrets.attestationPublicKeyMap,
   });
 
   if (!keyConfigCheck.ok) {
-    await safeRecordAudit(dbClient, {
-      actorType: 'system',
-      actorId: telegramId,
-      action: 'TRIAL_ABORTED_INVALID_SIGNING_CONFIG',
-      entityType: 'trial_handoff',
-      entityId: telegramId,
-      metadata: { reason: keyConfigCheck.reason },
-      createdAt: nowIso,
-    });
     return {
       ok: false,
       code: 'SERVER_UNAVAILABLE',
@@ -361,20 +423,33 @@ export default async function activateTrial(input = {}, ctx = {}) {
     };
   }
 
-  // 3. Verify 48-byte (64-char Base64URL) HMAC-SHA256-128 handoff token
+  // 5. Verify BOTH 48-byte HMAC-SHA256-128 handoff token AND Ed25519 channel membership attestation
   let tokenCheck = await verifyCompactHandoffToken({
     token: startParam,
     keyMap: secrets.handoffKeyMap,
     nowSec,
   });
 
-  // If the token uses a newly rotated `kid` that was not in the 60s isolate cache,
-  // immediately invalidate the cache and perform a single `{ consistent: true }` KV reload.
-  if (!tokenCheck.ok && tokenCheck.reason === 'UNKNOWN_HANDOFF_KEY_ID' && secrets.fromCache) {
+  let attestationCheck = await verifyMembershipAttestationEd25519({
+    attestationToken: rawMembershipAttestation,
+    publicKeyMap: secrets.attestationPublicKeyMap,
+    expectedTelegramId: telegramId,
+    nowSec,
+  });
+
+  // If either token or attestation uses a newly rotated `kid` not yet in the 60s isolate cache,
+  // immediately invalidate the cache and perform a single `{ consistent: true }` KV reload (cooldown-bounded).
+  const needsConsistentRefresh =
+    secrets.fromCache &&
+    ((!tokenCheck.ok && tokenCheck.reason === 'UNKNOWN_HANDOFF_KEY_ID') ||
+      (!attestationCheck.ok && attestationCheck.reason === 'UNKNOWN_ATTESTATION_KEY_ID'));
+
+  if (needsConsistentRefresh) {
     secrets = await resolveRuntimeSecrets(kvClient, nowMs, true);
     keyConfigCheck = await validateServerSigningConfig({
       handoffKeyMap: secrets.handoffKeyMap,
       trialRsaPrivateKeyPem: secrets.trialRsaPrivateKeyPem,
+      attestationPublicKeyMap: secrets.attestationPublicKeyMap,
     });
     if (!keyConfigCheck.ok) {
       return {
@@ -389,18 +464,15 @@ export default async function activateTrial(input = {}, ctx = {}) {
       keyMap: secrets.handoffKeyMap,
       nowSec,
     });
+    attestationCheck = await verifyMembershipAttestationEd25519({
+      attestationToken: rawMembershipAttestation,
+      publicKeyMap: secrets.attestationPublicKeyMap,
+      expectedTelegramId: telegramId,
+      nowSec,
+    });
   }
 
   if (!tokenCheck.ok) {
-    await safeRecordAudit(dbClient, {
-      actorType: 'user',
-      actorId: telegramId,
-      action: 'TRIAL_REJECTED_INVALID_HANDOFF_TOKEN',
-      entityType: 'trial_handoff',
-      entityId: telegramId,
-      metadata: { reason: tokenCheck.reason, code: tokenCheck.code },
-      createdAt: nowIso,
-    });
     return {
       ok: false,
       code: tokenCheck.code,
@@ -409,14 +481,52 @@ export default async function activateTrial(input = {}, ctx = {}) {
     };
   }
 
-  const { attemptIdHex, fp160Hex, exp: tokenExpSec } = tokenCheck;
+  if (!attestationCheck.ok) {
+    return {
+      ok: false,
+      code: attestationCheck.code,
+      reason: attestationCheck.reason,
+      channel: ATTESTATION_REQUIRED_CHANNEL,
+      message: 'Verified channel membership attestation is invalid or expired.',
+    };
+  }
 
-  // 4. Durable Nonce Consumption (`request_nonces` single-statement atomic insert)
+  const { attemptIdHex, fp160Hex, exp: tokenExpSec } = tokenCheck;
+  const { jti: attestationJti, exp: attestationExpSec } = attestationCheck.payload;
+
+  // 6. Atomic Single-Use Attestation JTI Consumption (`request_nonces`)
+  //    Consumed BEFORE handoff nonce consumption, user creation, Trial insertion, or receipt signing.
+  //    NOTE: Consumed attestation JTIs are NEVER deleted by compensating cleanup on post-JTI failures,
+  //    ensuring failed requests require a fresh backend-issued attestation and can never replay a spent JTI.
+  const attestationNonceExpiresIso = new Date((attestationExpSec + 3600) * 1000).toISOString();
+  const consumedAttestations = await dbClient
+    .insert(requestNonces)
+    .values({
+      scope: TRIAL_ATTESTATION_NONCE_SCOPE,
+      nonce: attestationJti,
+      actorKey: telegramId,
+      expiresAt: attestationNonceExpiresIso,
+      createdAt: nowIso,
+    })
+    .onConflictDoNothing()
+    .returning();
+
+  if (!Array.isArray(consumedAttestations) || consumedAttestations.length === 0) {
+    return {
+      ok: false,
+      code: 'ATTESTATION_REPLAYED',
+      reason: 'ATTESTATION_JTI_ALREADY_USED',
+      channel: ATTESTATION_REQUIRED_CHANNEL,
+      message: 'This channel membership attestation has already been used.',
+    };
+  }
+
+  // 7. Durable Handoff Nonce Consumption (`request_nonces` single-statement atomic insert)
   const nonceExpiresIso = new Date((tokenExpSec + 3600) * 1000).toISOString();
   const consumedNonces = await dbClient
     .insert(requestNonces)
     .values({
-      scope: 'trial_handoff',
+      scope: TRIAL_HANDOFF_NONCE_SCOPE,
       nonce: attemptIdHex,
       actorKey: `${telegramId}:${fp160Hex}`,
       expiresAt: nonceExpiresIso,
@@ -426,15 +536,6 @@ export default async function activateTrial(input = {}, ctx = {}) {
     .returning();
 
   if (!Array.isArray(consumedNonces) || consumedNonces.length === 0) {
-    await safeRecordAudit(dbClient, {
-      actorType: 'user',
-      actorId: telegramId,
-      action: 'TRIAL_REPLAY_BLOCKED',
-      entityType: 'request_nonce',
-      entityId: attemptIdHex,
-      metadata: { fp160Hex },
-      createdAt: nowIso,
-    });
     return {
       ok: false,
       code: 'REQUEST_REPLAYED',
@@ -442,7 +543,7 @@ export default async function activateTrial(input = {}, ctx = {}) {
     };
   }
 
-  // 5. Application-Level Referential Integrity & Pre-Check Before Creating `users` Row
+  // 8. Application-Level Referential Integrity & Pre-Check Before Creating `users` Row
   let user = await dbClient
     .select()
     .from(users)
@@ -461,19 +562,6 @@ export default async function activateTrial(input = {}, ctx = {}) {
       .get();
 
     if (existingDeviceTrial && String(existingDeviceTrial.telegramId) !== telegramId) {
-      await safeRecordAudit(dbClient, {
-        actorType: 'user',
-        actorId: telegramId,
-        action: 'TRIAL_REJECTED_ALREADY_USED',
-        entityType: 'trial_activation',
-        entityId: `${telegramId}:${fp160Hex}`,
-        metadata: {
-          reason: 'DEVICE_ALREADY_CLAIMED_BY_ANOTHER_USER',
-          fp160Hex,
-        },
-        createdAt: nowIso,
-      });
-
       return {
         ok: false,
         code: 'TRIAL_ALREADY_USED',

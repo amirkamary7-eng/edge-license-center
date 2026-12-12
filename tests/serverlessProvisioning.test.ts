@@ -195,4 +195,59 @@ describe('Phase 1.7.1 Step 1.2.7 — Mini App Owner Provisioning Client (serverl
     expect((err2 as ServerlessProvisioningError).code).toBe('INVALID_TRIAL_RSA_PRIVATE_KEY');
     expect((err2 as ServerlessProvisioningError).message).not.toContain('BEGIN PRIVATE KEY');
   });
+
+  it('supports optional attestationEd25519PublicKeys in submitSecretProvisioning while leaving browser storage untouched', async () => {
+    const callSpy = vi.fn((endpoint, payload, cb) => {
+      cb(null, {
+        ok: true,
+        action: 'provisionSecrets',
+        ownerTelegramId: '831704732',
+        activeHmacKids: ['0'],
+        trialRsaKeyId: 'edge-trial-rsa-v1',
+        activeAttestationKids: ['edge-attest-ed25519-v1'],
+        configVersion: 2,
+        updatedAt: '2026-12-11T00:00:00.000Z',
+        cacheInvalidation: {
+          sameIsolateCleared: true,
+          crossIsolateMaxTtlMs: 60000,
+          newHmacKidImmediateRefresh: true,
+        },
+      });
+    });
+    const { storageGetSpy, storageSetSpy } = installMockWindow(callSpy);
+
+    const sampleHmac0 = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    const sampleRsaPem = '-----BEGIN PRIVATE KEY-----\nTEST_ONLY_DUMMY_BODY\n-----END PRIVATE KEY-----';
+    const sampleEdPub = '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAAAAAAAAAAAAAAAAAAAAA\n-----END PUBLIC KEY-----';
+
+    const res = await submitSecretProvisioning({
+      challenge: 'b'.repeat(64),
+      expectedConfigVersion: 1,
+      config: {
+        handoffHmacKeys: { '0': sampleHmac0 },
+        trialRsaPrivateKeyPem: sampleRsaPem,
+        trialRsaKeyId: 'edge-trial-rsa-v1',
+        attestationEd25519PublicKeys: { ' edge-attest-ed25519-v1 ': ` ${sampleEdPub} ` },
+      },
+    });
+
+    expect(callSpy).toHaveBeenCalledWith(
+      'adminProvisionSecrets',
+      {
+        action: 'provisionSecrets',
+        challenge: 'b'.repeat(64),
+        expectedConfigVersion: 1,
+        config: {
+          handoffHmacKeys: { '0': sampleHmac0 },
+          trialRsaPrivateKeyPem: sampleRsaPem,
+          trialRsaKeyId: 'edge-trial-rsa-v1',
+          attestationEd25519PublicKeys: { 'edge-attest-ed25519-v1': sampleEdPub },
+        },
+      },
+      expect.any(Function)
+    );
+    expect(res.activeAttestationKids).toEqual(['edge-attest-ed25519-v1']);
+    expect(storageGetSpy).not.toHaveBeenCalled();
+    expect(storageSetSpy).not.toHaveBeenCalled();
+  });
 });

@@ -241,6 +241,38 @@ export interface IdempotencyRecord {
   expires_at: string;
 }
 
+export type ChannelMembershipGateStatus =
+  | 'member'
+  | 'non_member'
+  | 'verification_unavailable';
+
+export interface ChannelMembershipSnapshot {
+  channel: string;
+  status: ChannelMembershipGateStatus;
+  ownerBypass: boolean;
+  checkedAtIso: string;
+}
+
+export interface ChannelGateVerifyResponse {
+  ok: boolean;
+  channel: string;
+  status: ChannelMembershipGateStatus;
+  ownerBypass: boolean;
+  checkedAtIso: string;
+}
+
+export interface TrialAttestationResponse {
+  ok: true;
+  attestation: string;
+  channel: string;
+  kid: string;
+  jti: string;
+  issuedAt: string;
+  expiresAt: string;
+  ttlSeconds: number;
+  ownerBypass: boolean;
+}
+
 export interface AuthSessionResponse {
   authenticated: boolean;
   authMode: 'telegram_init_data' | 'bearer_session' | 'phase0_preview';
@@ -250,6 +282,7 @@ export interface AuthSessionResponse {
   user: UserRecord;
   adminRole: AdminRole | null;
   permissions: string[];
+  channelMembership: ChannelMembershipSnapshot;
 }
 
 export interface AdminDashboardSummary {

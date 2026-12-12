@@ -4,6 +4,7 @@ import type {
   AdminRole,
   AuditLogRecord,
   AuthSessionResponse,
+  ChannelGateVerifyResponse,
   DeviceRecord,
   LicenseHistoryRecord,
   LicenseRecord,
@@ -17,6 +18,7 @@ import type {
   SystemSettingRecord,
   TicketPriority,
   TicketStatus,
+  TrialAttestationResponse,
   UserRecord,
   UserStatus,
 } from '../shared/types';
@@ -150,6 +152,14 @@ export const apiClient = {
   },
 
   getSession: () => requestJson<AuthSessionResponse>('/api/v1/me'),
+  verifyChannelMembership: () =>
+    requestJson<ChannelGateVerifyResponse>('/api/v1/channel-gate/verify', {
+      method: 'POST',
+    }),
+  requestTrialAttestation: () =>
+    requestJson<TrialAttestationResponse>('/api/v1/trial/attestation', {
+      method: 'POST',
+    }),
   listOrders: () => requestJson<{ orders: OrderRecord[] }>('/api/v1/orders'),
   createOrder: (
     planCode: string,

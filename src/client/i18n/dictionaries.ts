@@ -21,6 +21,24 @@ export interface ShellDictionary {
     optionHint: string;
     footnote: string;
   };
+  channelGate: {
+    title: string;
+    checkingTitle: string;
+    checkingDescription: string;
+    requiredBadge: string;
+    channelLabel: string;
+    description: string;
+    notMemberNotice: string;
+    unavailableTitle: string;
+    unavailableDescription: string;
+    joinChannelCta: string;
+    verifyCta: string;
+    retryVerifyCta: string;
+    verifyingLabel: string;
+    stillNotMemberFeedback: string;
+    unavailableFeedback: string;
+    footnote: string;
+  };
   tabs: {
     home: string;
     subscription: string;
@@ -326,6 +344,28 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
       optionLabel: 'فارسی',
       optionHint: 'راست‌به‌چپ · فارسی',
       footnote: 'هر زمان می‌توانید زبان را از بخش حساب تغییر دهید.',
+    },
+    channelGate: {
+      title: 'عضویت در کانال رسمی الزامی است',
+      checkingTitle: 'در حال بررسی عضویت کانال...',
+      checkingDescription: 'در حال تأیید عضویت شما در کانال رسمی @AMIR_BTC_2024 هستیم.',
+      requiredBadge: 'دسترسی محدود به اعضا',
+      channelLabel: 'کانال رسمی تلگرام',
+      description:
+        'برای محافظت از سرویس و دسترسی به اشتراک‌ها، لایسنس‌ها، دوره آزمایشی و اتصال حساب، ابتدا عضو کانال رسمی AMIRBTC شوید.',
+      notMemberNotice: 'تا زمانی که عضویت شما تأیید نشود، بخش‌های پنل و امکانات مینی‌اپ در دسترس نخواهد بود.',
+      unavailableTitle: 'بررسی عضویت موقتاً در دسترس نیست',
+      unavailableDescription:
+        'در حال حاضر به دلیل خطای موقت ارتباط با تلگرام، تأیید عضویت شما در @AMIR_BTC_2024 انجام نشد. لطفاً پس از اطمینان از عضویت، دوباره بررسی کنید.',
+      joinChannelCta: 'عضویت در @AMIR_BTC_2024',
+      verifyCta: 'بررسی عضویت',
+      retryVerifyCta: 'تلاش مجدد بررسی عضویت',
+      verifyingLabel: 'در حال استعلام زنده...',
+      stillNotMemberFeedback:
+        'عضویت شما در کانال @AMIR_BTC_2024 هنوز تأیید نشده است. ابتدا عضو کانال شوید و سپس دوباره دکمه بررسی را بزنید.',
+      unavailableFeedback:
+        'سرویس استعلام عضویت موقتاً پاسخ نداد. چند لحظه بعد دوباره دکمه بررسی را لمس کنید.',
+      footnote: 'تأیید عضویت به‌صورت زنده و ایمن روی سرور انجام می‌شود.',
     },
     tabs: {
       home: 'خانه',
@@ -651,6 +691,28 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
       optionLabel: 'English',
       optionHint: 'Left-to-Right · English',
       footnote: 'You can change your language anytime in Account settings.',
+    },
+    channelGate: {
+      title: 'Official Channel Membership Required',
+      checkingTitle: 'Checking channel membership...',
+      checkingDescription: 'Verifying your membership in @AMIR_BTC_2024 on the server.',
+      requiredBadge: 'Members Only',
+      channelLabel: 'Official Telegram Channel',
+      description:
+        'To protect service integrity and unlock subscriptions, licenses, trial activation, and app pairing, join the official AMIRBTC channel first.',
+      notMemberNotice: 'Mini App features remain locked until your channel membership is confirmed.',
+      unavailableTitle: 'Membership Verification Temporarily Unavailable',
+      unavailableDescription:
+        'We could not verify your @AMIR_BTC_2024 membership right now due to a temporary Telegram API issue. Make sure you have joined and try again.',
+      joinChannelCta: 'Join @AMIR_BTC_2024',
+      verifyCta: 'Verify Membership',
+      retryVerifyCta: 'Try Verification Again',
+      verifyingLabel: 'Verifying live status...',
+      stillNotMemberFeedback:
+        'Your membership in @AMIR_BTC_2024 was not confirmed yet. Join the channel first, then tap Verify Membership.',
+      unavailableFeedback:
+        'Live membership verification is temporarily unavailable. Please try again in a moment.',
+      footnote: 'Membership is verified strictly on the server via Telegram.',
     },
     tabs: {
       home: 'Home',

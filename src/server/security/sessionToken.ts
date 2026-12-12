@@ -16,12 +16,80 @@ function base64UrlDecode(input: string): string {
   return Buffer.from(input, 'base64url').toString('utf8');
 }
 
-export function deriveSessionSigningKey(sessionSecret: string, botToken: string): string {
-  const material = sessionSecret.trim() || botToken.trim();
-  if (!material) {
-    throw new Error('SESSION_SIGNING_SECRET_NOT_CONFIGURED');
+export const MIN_SESSION_SECRET_BYTES = 32;
+const MIN_UNIQUE_SECRET_CHARS = 8;
+const PLACEHOLDER_SECRET_PATTERN =
+  /^(replace[_-]?with|change[_-]?me|changeme|your[_-]?secret|example[_-]?secret|placeholder|session[_-]?secret|dummy[_-]?secret)/i;
+
+export class SessionSecretConfigError extends Error {
+  public readonly code: string;
+  public readonly statusCode: number;
+
+  constructor(code: string, message: string, statusCode = 503) {
+    super(message);
+    this.name = 'SessionSecretConfigError';
+    this.code = code;
+    this.statusCode = statusCode;
   }
-  return crypto.createHmac('sha256', 'EDGE_SESSION_V1').update(material).digest('hex');
+}
+
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * Validates that SESSION_SECRET is independently configured, contains at least
+ * 32 bytes of non-placeholder, non-trivial secret material, and never equals
+ * TELEGRAM_BOT_TOKEN. Never includes secret material in thrown errors.
+ */
+export function validateSessionSecret(
+  sessionSecret: string | undefined,
+  botToken?: string
+): string {
+  const trimmed = typeof sessionSecret === 'string' ? sessionSecret.trim() : '';
+  if (!trimmed) {
+    throw new SessionSecretConfigError(
+      'SESSION_SECRET_NOT_CONFIGURED',
+      'SESSION_SECRET must be independently configured and non-empty.'
+    );
+  }
+
+  if (Buffer.byteLength(trimmed, 'utf8') < MIN_SESSION_SECRET_BYTES) {
+    throw new SessionSecretConfigError(
+      'SESSION_SECRET_TOO_SHORT',
+      `SESSION_SECRET must contain at least ${MIN_SESSION_SECRET_BYTES} bytes of secret material.`
+    );
+  }
+
+  const trimmedBotToken = typeof botToken === 'string' ? botToken.trim() : '';
+  if (trimmedBotToken && timingSafeStringEqual(trimmed, trimmedBotToken)) {
+    throw new SessionSecretConfigError(
+      'SESSION_SECRET_REUSES_BOT_TOKEN',
+      'SESSION_SECRET must be independent from TELEGRAM_BOT_TOKEN.'
+    );
+  }
+
+  if (
+    PLACEHOLDER_SECRET_PATTERN.test(trimmed) ||
+    new Set(trimmed).size < MIN_UNIQUE_SECRET_CHARS
+  ) {
+    throw new SessionSecretConfigError(
+      'SESSION_SECRET_TOO_WEAK',
+      'SESSION_SECRET must be a cryptographically strong, non-placeholder secret.'
+    );
+  }
+
+  return trimmed;
+}
+
+export function deriveSessionSigningKey(sessionSecret: string, botToken?: string): string {
+  const validSecret = validateSessionSecret(sessionSecret, botToken);
+  return crypto.createHmac('sha256', 'EDGE_SESSION_V1').update(validSecret).digest('hex');
 }
 
 export function signSessionToken(

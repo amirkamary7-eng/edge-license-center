@@ -9,6 +9,11 @@ export {
   SupportShellView,
 } from './DestinationShells';
 export {
+  ChannelMembershipGateView,
+  type ChannelMembershipGateViewProps,
+  type ClientChannelGateState,
+} from './ChannelMembershipGateView';
+export {
   LanguageOnboardingView,
   type LanguageOnboardingViewProps,
 } from './LanguageOnboardingView';

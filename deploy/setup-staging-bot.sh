@@ -18,7 +18,7 @@ if [[ "${STAGING_APP_URL}" != https://* ]]; then
   exit 1
 fi
 
-WEBHOOK_URL="${STAGING_APP_URL%/}/api/v1/bot/webhook"
+WEBHOOK_URL="${STAGING_APP_URL%/}/api/v1/bot/v2/webhook"
 API_BASE="https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}"
 
 tg_call() {

@@ -11,7 +11,7 @@ This repository contains the complete **Phase 0 Bootstrap**:
 - Real Telegram Mini App `initData` HMAC-SHA256 verification and replay protection
 - Polygon PoS Native USDC `Transfer(address,address,uint256)` receipt verifier + anti-replay `UNIQUE(tx_hash)` enforcement
 - RSA-2048 (`RSA-SHA256`) license signing & verification engine + Android device binding
-- Stateless Cloudflare Worker gateway skeleton (`cloudflare-worker/`) for daily EDGE Android validation
+- Stateless Cloudflare Gateway (`cloudflare-gateway/`) for EDGE Android validation and Telegram Serverless (`tgcloud/`) as the canonical commercial authority
 - Comprehensive Vitest unit & integration test suite
 
 > **Phase 0 Safety Guard**: `PAYMENT_VERIFICATION_MODE=DRY_RUN` and `LICENSE_ISSUANCE_MODE=DRY_RUN` are enforced by default. No live on-chain settlement, no real license issuance, and no public deployment occur in Phase 0.

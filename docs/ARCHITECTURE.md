@@ -1,51 +1,69 @@
 # System Architecture — EDGE LICENSE CENTER by AMIRBTC
 
-## 1. High-Level Topology
+> **Phase 1.8.4.3.4 Architecture Status:**
+> - **Sole Canonical Commercial & Identity Authority:** Telegram Serverless SQLite (`tgcloud/`).
+> - **Active Telegram Bot Webhook:** Express Bot V2 at `POST /api/v1/bot/v2/webhook` (backed exclusively by isolated `BOT_OPERATIONAL_DB_PATH` and enforcing `@AMIR_BTC_2024` mandatory channel membership).
+> - **Active Stateless Android Gateway:** `cloudflare-gateway/` (`edge-license-gateway`, zero D1/R2/KV/Durable Objects bindings).
+> - **Removed Legacy Entry Points:**
+>   - `POST /api/v1/bot/webhook` (legacy Express Bot V1) — permanently returns `HTTP 410 Gone`; legacy `src/server/bot/commands.ts` and `src/server/bot/webhookHandler.ts` physically removed (preserved in Git history).
+>   - `cloudflare-worker/` (obsolete Path B-1 Cloudflare D1 Worker, D1 migrations, D1 tests, and Path B-1 doc) — physically removed from the active repository (preserved in Git history).
+
+---
+
+## 1. Current High-Level Topology
 
 ```
 [Telegram User / Admin]
-   ├── @EDGE_LicenceBot (Webhook -> POST /api/v1/bot/webhook)
-   └── Telegram Mini App SPA (HTTPS + X-Telegram-Init-Data HMAC)
-            │
-            ▼
-[Primary Backend: Node.js + Express + SQLite (WAL)]
-   ├── Auth & RBAC Layer (Telegram HMAC-SHA256 + admins table)
-   ├── Payment Engine (Server-priced orders + Polygon PoS Native USDC verifier + Anti-replay)
-   ├── License Engine (RSA-2048 SHA-256 signer + Device binding + Revocation)
-   ├── Admin Engine (Dashboard, Users, Orders, Payments, Finance, Audit Logs, RBAC)
-   └── Audit Logger (Immutable security/operational trail)
-            ▲
-            │ (HTTPS + X-Edge-Gateway-Secret)
-[Cloudflare Worker — Stateless Edge Gateway]
-            ▲
-            │ (Daily 24h online license validation)
+   ├── @EDGE_LicenceBot (Webhook ──► POST /api/v1/bot/v2/webhook)
+   │      ├── Mandatory @AMIR_BTC_2024 channel membership gate (fail-closed)
+   │      ├── Isolated Bot Operational SQLite (`BOT_OPERATIONAL_DB_PATH`)
+   │      └── Safe Mini App deep links (zero commercial DB writes)
+   │
+   └── Telegram Mini App SPA (HTTPS + Single-use initData ──► Bearer HMAC Session)
+          ├── Express API (`POST /api/v1/trial/attestation` -> Ed25519 membership attestation)
+          └── Telegram Serverless RPC (`tgcloud/endpoints/activateTrial.js` -> RSA-2048 receipt)
+                       │
+                       ▼
+[Telegram Serverless SQLite (`tgcloud/`) — Sole Canonical Commercial & Identity Source of Truth]
+   ├── Users, Subscriptions, Payments, Devices, Trial Activations, Licenses, Revocations
+   ├── Ed25519 SPKI public keys (`TRIAL_ATTESTATION_ED25519_PUBLIC_KEYS_JSON`) in KV
+   └── RSA-2048 Trial receipt signing (`TRIAL_RSA_PRIVATE_KEY_PEM`)
+
 [EDGE by AMIRBTC Android Application]
+          │ (HTTPS + Device ECDSA Keystore PoP)
+          ▼
+[Cloudflare Gateway (`cloudflare-gateway/` — `edge-license-gateway`, Stateless Only)]
+   └── Zero D1 / R2 / KV / Durable Object bindings; HMAC handoff token issuance & edge validation
 ```
 
-## 2. Backend Module Boundaries
+---
 
-- `src/server/db/`: Connection manager (WAL, `PRAGMA foreign_keys = ON`, `busy_timeout = 5000`, `BEGIN IMMEDIATE`) and versioned idempotent SQL migrator.
-- `src/server/security/`:
-  - `telegramAuth.ts`: Official WebApp `initData` HMAC-SHA256 verification + `auth_date` replay window.
-  - `rsaSigner.ts`: Canonical JSON serialization + RSA-2048 `RSA-SHA256` signing/verification.
-  - `rbac.ts`: Least-privilege permission matrix for `super_admin`, `admin`, `finance`, `support`, `auditor`.
-- `src/server/modules/payment/`:
-  - `polygonVerifier.ts`: Strict ERC-20 `Transfer` log parser pinned exclusively to Native USDC (`0x3c499c542cef5e3811e1192ce70d8cc03d5c3359`) and treasury wallet (`0xf5fdefb5b02be3b7e16df37859dca111526bcc05`), rejecting bridged USDC.e, reverted transactions, underpayments, and <30 confirmations.
-  - `paymentService.ts`: Creates orders strictly from server SQLite `plans` prices; records TxID inside an `IMMEDIATE` transaction enforcing `UNIQUE(tx_hash) COLLATE NOCASE`; guarded by `PAYMENT_VERIFICATION_MODE=DRY_RUN` in Phase 0.
-- `src/server/modules/license/`:
-  - `licenseService.ts`: Generates `EDGE-XXXX-XXXX-XXXX-XXXX` keys, signs payloads with RSA-2048 (blocked in Phase 0 `DRY_RUN`), supports revoke/block, enforces `max_devices` atomic device binding, and serves the daily EDGE Android validation endpoint.
-- `src/server/bot/`:
-  - `commands.ts` & `webhookHandler.ts`: `@EDGE_LicenceBot` command & inline keyboard skeleton with constant-time `X-Telegram-Bot-Api-Secret-Token` validation.
+## 2. Active Backend & Edge Module Boundaries
 
-## 3. SQLite Relational Schema (10 Core Tables)
+- **`tgcloud/` (Canonical Serverless Backend):**
+  - Sole source of truth for commercial and identity records.
+  - `tgcloud/endpoints/activateTrial.js`: Enforces numeric `ctx.initData.user.id`, strict `auth_date` freshness, verified Ed25519 membership attestation for `@AMIR_BTC_2024`, atomic single-use `jti` burn, device uniqueness, and RSA-2048 receipt signing.
+  - `tgcloud/endpoints/adminProvisionSecrets.js`: Owner-only key provisioning & rotation (HMAC handoff, RSA-2048 Trial signing, Ed25519 SPKI attestation public keys).
+- **`src/server/bot/runtime/` (Active Bot V2 Runtime):**
+  - `webhookRuntime.ts`: Mounted at `POST /api/v1/bot/v2/webhook`. Enforces fail-closed `TELEGRAM_WEBHOOK_SECRET`, constant-time verification, payload cap, private-chat-only isolation, atomic lease-based `update_id` recovery, and bounded execution timeouts.
+  - `channelGate.ts` & `router.ts`: Enforces `@AMIR_BTC_2024` mandatory channel membership before exposing any protected navigation or Mini App `web_app` buttons (including during maintenance mode, actor-mismatch replay, and malformed input).
+  - `botDataStore.ts` & `operationalMigrations.ts`: Isolated `BOT_OPERATIONAL_DB_PATH` storing strictly non-commercial operational state (`bot_chat_locales`, webhook leases, membership cache, known chats, maintenance flag, bot audit trail).
+- **`src/server/security/` (Express Security Primitives):**
+  - `telegramAuth.ts`: Official WebApp `initData` HMAC-SHA256 verification + `auth_date` freshness + single-use exchange anti-replay.
+  - `trialAttestation.ts`: Dedicated Ed25519 PKCS#8 attestation signer (`POST /api/v1/trial/attestation`) bound to live `bypassCache: true` `@AMIR_BTC_2024` verification.
+  - `rsaSigner.ts`, `rbac.ts`, `sessionToken.ts`, `rateLimiter.ts`, `idempotency.ts`.
+- **`cloudflare-gateway/` (Active Stateless Android Edge Gateway):**
+  - Standalone Worker (`edge-license-gateway`) with zero persistent storage bindings (`d1_databases`, `r2_buckets`, `kv_namespaces`, `durable_objects` forbidden and enforced by automated tests).
 
-1. `users`: Canonical Telegram user accounts (`telegram_id` UNIQUE, `status` CHECK).
-2. `admins`: RBAC roles bound 1:1 to `users` (`super_admin`, `admin`, `finance`, `support`, `auditor`).
-3. `plans`: Authoritative server-side catalog (`EDGE_1M`, `EDGE_3M`, `EDGE_6M`, `EDGE_12M` in micro-USDC integer units to prevent floating-point drift).
-4. `orders`: Server-priced purchase intents referencing `users` & `plans` with expiration timestamps.
-5. `payments`: Submitted Polygon PoS transactions with `tx_hash TEXT NOT NULL UNIQUE COLLATE NOCASE` preventing replay attacks across orders.
-6. `subscriptions`: Active/expired/revoked access periods (`expires_at > starts_at` CHECK, 1:1 `order_id` UNIQUE).
-7. `licenses`: RSA-2048 signed license keys referencing `subscriptions` & `users` with `rsa_key_id`, `payload_json`, `signature_base64`, and revocation metadata.
-8. `devices`: Bound Android device fingerprints (`UNIQUE(license_id, device_fingerprint)`).
-9. `audit_logs`: Tamper-evident operational and security events (`actor_type`, `action`, `severity`, `metadata_json`, `ip_address`).
-10. `system_settings`: Core platform parameters with `is_immutable` flag protecting Polygon USDC contract and treasury wallet configuration.
+---
+
+## 3. Removed / Frozen Legacy Components
+
+1. **Legacy Express Bot Webhook (`POST /api/v1/bot/webhook`):**
+   - Permanently unmounted from `src/server/app.ts` and returns `HTTP 410 Gone` (`LEGACY_BOT_WEBHOOK_DECOMMISSIONED`).
+   - Obsolete `src/server/bot/commands.ts` and `src/server/bot/webhookHandler.ts` were physically removed in Phase 1.8.4.3.4 (recoverable from Git history only).
+2. **Legacy Express Commercial SQLite (`src/server/modules/*`, `src/server/db/*`):**
+   - Frozen legacy infrastructure still backing Mini App REST routes and background schedulers pending commercial migration to `tgcloud/`; never accessed by Bot V2 (`src/server/bot/runtime/*`) and never expanded as a parallel commercial authority.
+3. **Obsolete Path B-1 Cloudflare D1 Worker (`cloudflare-worker/`):**
+   - Superseded by `tgcloud/` (canonical SQLite) + `cloudflare-gateway/` (stateless Android gateway).
+   - Physically removed in Phase 1.8.4.3.4 (along with `tests/pathB1.staging.test.ts` and `docs/PATH_B1_ARCHITECTURE_AND_STAGING.md`). Git history remains the sole historical archive.

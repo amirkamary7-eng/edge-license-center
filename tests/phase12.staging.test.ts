@@ -4,7 +4,7 @@ import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createApiApp } from '../src/server/app';
-import { escapeTelegramHtml } from '../src/server/bot/commands';
+import { escapeTelegramHtml } from '../src/server/bot/runtime/htmlEscape';
 import type {
   AnswerCallbackQueryParams,
   SendMessageParams,
@@ -102,7 +102,7 @@ describe('Phase 1.2 Staging Integration — @EDGE_LicenceBot E2E, Poller, Notifi
     }
   });
 
-  it('executes full @EDGE_LicenceBot webhook commands end-to-end (start, plans, buy, tx/pay, status, renew, upgrade, profile, license, support, ticket)', async () => {
+  it('blocks legacy /api/v1/bot/webhook (410) and executes Bot V2 onboarding & verified member handoffs end-to-end', async () => {
     const db = openDatabase(':memory:');
     runMigrations(db);
     const botClient = new RecordingBotClient();
@@ -118,7 +118,15 @@ describe('Phase 1.2 Staging Integration — @EDGE_LicenceBot E2E, Poller, Notifi
       RATE_LIMIT_ENABLED: 'false',
     });
 
-    const app = createApiApp({ db, env, botClient });
+    const app = createApiApp({
+      db,
+      env,
+      botClient: {
+        sendMessage: (p) => botClient.sendMessage(p),
+        answerCallbackQuery: (p) => botClient.answerCallbackQuery(p),
+        getChatMember: async () => ({ ok: true, status: 'member' }),
+      },
+    });
     const server = http.createServer(app);
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
     const addr = server.address();
@@ -130,9 +138,26 @@ describe('Phase 1.2 Staging Integration — @EDGE_LicenceBot E2E, Poller, Notifi
       db.close();
     });
 
+    const userFrom = { id: 55110022, first_name: 'AmirTest', username: 'amir_staging', language_code: 'fa' };
+
+    // 0. Legacy /api/v1/bot/webhook is permanently decommissioned (410)
+    const legacyRes = await fetch(`${baseUrl}/api/v1/bot/webhook`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Telegram-Bot-Api-Secret-Token': webhookSecret,
+      },
+      body: JSON.stringify({
+        update_id: 999,
+        callback_query: { id: 'cb-buy-legacy', from: userFrom, data: 'buy:EDGE_3M' },
+      }),
+    });
+    expect(legacyRes.status).toBe(410);
+    expect((db.prepare('SELECT COUNT(*) AS cnt FROM orders').get() as { cnt: number }).cnt).toBe(0);
+
     let updateId = 1000;
-    const sendWebhook = async (payload: Record<string, unknown>) => {
-      const res = await fetch(`${baseUrl}/api/v1/bot/webhook`, {
+    const sendV2Webhook = async (payload: Record<string, unknown>) => {
+      const res = await fetch(`${baseUrl}/api/v1/bot/v2/webhook`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -147,90 +172,37 @@ describe('Phase 1.2 Staging Integration — @EDGE_LicenceBot E2E, Poller, Notifi
       };
     };
 
-    const userFrom = { id: 55110022, first_name: 'AmirTest', username: 'amir_staging', language_code: 'fa' };
-
-    // 1. /start@EDGE_LicenceBot
-    const startRes = await sendWebhook({
+    // 1. /start@EDGE_LicenceBot triggers explicit language onboarding
+    const startRes = await sendV2Webhook({
       message: { message_id: 1, from: userFrom, chat: { id: 55110022, type: 'private' }, text: '/start@EDGE_LicenceBot' },
     });
-    expect(startRes.reply?.text).toContain('@EDGE_LicenceBot');
+    expect(startRes.reply?.text).toContain('EDGE LICENSE CENTER');
     expect(botClient.sentMessages.length).toBe(1);
 
-    // 2. /plans
-    const plansRes = await sendWebhook({
+    // 2. Select Persian locale -> verified member reaches main menu
+    const langRes = await sendV2Webhook({
+      callback_query: {
+        id: 'cb-lang-fa',
+        from: userFrom,
+        message: { message_id: 1, chat: { id: 55110022, type: 'private' } },
+        data: 'lang:set:fa:55110022',
+      },
+    });
+    expect(langRes.reply?.text).toContain('EDGE LICENSE CENTER');
+    expect(botClient.callbackAnswers.some((c) => c.callbackQueryId === 'cb-lang-fa')).toBe(true);
+
+    // 3. /plans & /support hand off cleanly to Mini App without touching Express SQLite orders/tickets
+    const plansRes = await sendV2Webhook({
       message: { message_id: 2, from: userFrom, chat: { id: 55110022, type: 'private' }, text: '/plans' },
     });
-    expect(plansRes.reply?.text).toContain('EDGE_1M');
-    expect(plansRes.reply?.text).toContain('EDGE_12M');
+    expect(plansRes.reply?.inlineKeyboard.length).toBeGreaterThan(0);
 
-    // 3. Callback buy:EDGE_3M
-    const buyRes = await sendWebhook({
-      callback_query: { id: 'cb-buy-3m', from: userFrom, data: 'buy:EDGE_3M' },
+    const supportRes = await sendV2Webhook({
+      message: { message_id: 3, from: userFrom, chat: { id: 55110022, type: 'private' }, text: '/support' },
     });
-    expect(buyRes.reply?.text).toContain('EDGE-');
-    expect(botClient.callbackAnswers.some((c) => c.callbackQueryId === 'cb-buy-3m')).toBe(true);
-
-    const orderMatch = buyRes.reply?.text.match(/EDGE-[A-Z0-9-]+/);
-    expect(orderMatch).toBeTruthy();
-    const orderCode = orderMatch![0];
-
-    // 4. /pay alias (submits TxID in DRY_RUN mode)
-    const txHash = `0x${'a'.repeat(64)}`;
-    const payRes = await sendWebhook({
-      message: {
-        message_id: 3,
-        from: userFrom,
-        chat: { id: 55110022, type: 'private' },
-        text: `/pay ${orderCode} ${txHash}`,
-      },
-    });
-    expect(payRes.reply?.text).toContain('DRY_RUN');
-    expect(payRes.reply?.text).toContain('dry_run_recorded');
-
-    // 5. /status shows order + payment status
-    const statusRes = await sendWebhook({
-      message: { message_id: 4, from: userFrom, chat: { id: 55110022, type: 'private' }, text: '/status' },
-    });
-    expect(statusRes.reply?.text).toContain(orderCode);
-    expect(statusRes.reply?.text).toContain('dry_run_recorded');
-
-    // 6. /renew & /upgrade (no prior active sub -> prompts plan purchase cleanly)
-    const renewRes = await sendWebhook({
-      message: { message_id: 5, from: userFrom, chat: { id: 55110022, type: 'private' }, text: '/renew' },
-    });
-    expect(renewRes.reply?.text).toContain('اشتراک قبلی');
-
-    const upgradeRes = await sendWebhook({
-      message: { message_id: 6, from: userFrom, chat: { id: 55110022, type: 'private' }, text: '/upgrade' },
-    });
-    expect(upgradeRes.reply?.text).toContain('اشتراک قبلی');
-
-    // 7. /profile & /license
-    const profileRes = await sendWebhook({
-      message: { message_id: 7, from: userFrom, chat: { id: 55110022, type: 'private' }, text: '/profile' },
-    });
-    expect(profileRes.reply?.text).toContain('55110022');
-
-    const licenseRes = await sendWebhook({
-      message: { message_id: 8, from: userFrom, chat: { id: 55110022, type: 'private' }, text: '/license' },
-    });
-    expect(licenseRes.reply?.text).toContain('لایسنس');
-
-    // 8. /support & /ticket
-    const supportRes = await sendWebhook({
-      message: { message_id: 9, from: userFrom, chat: { id: 55110022, type: 'private' }, text: '/support' },
-    });
-    expect(supportRes.reply?.text).toContain('/ticket');
-
-    const ticketRes = await sendWebhook({
-      message: {
-        message_id: 10,
-        from: userFrom,
-        chat: { id: 55110022, type: 'private' },
-        text: '/ticket Staging Check | Testing E2E ticket creation via @EDGE_LicenceBot',
-      },
-    });
-    expect(ticketRes.reply?.text).toContain('TKT-');
+    expect(supportRes.reply?.inlineKeyboard.length).toBeGreaterThan(0);
+    expect((db.prepare('SELECT COUNT(*) AS cnt FROM orders').get() as { cnt: number }).cnt).toBe(0);
+    expect((db.prepare('SELECT COUNT(*) AS cnt FROM support_tickets').get() as { cnt: number }).cnt).toBe(0);
   });
 
   it('verifies Mini App initData auth, anti-replay, RBAC roles, and banned/suspended user blocking', async () => {
@@ -247,7 +219,15 @@ describe('Phase 1.2 Staging Integration — @EDGE_LicenceBot E2E, Poller, Notifi
       RATE_LIMIT_ENABLED: 'false',
     });
 
-    const app = createApiApp({ db, env });
+    const app = createApiApp({
+      db,
+      env,
+      botClient: {
+        sendMessage: async () => ({ ok: true, messageId: 1 }),
+        answerCallbackQuery: async () => ({ ok: true }),
+        getChatMember: async () => ({ ok: true, status: 'member' }),
+      },
+    });
     const server = http.createServer(app);
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
     const addr = server.address();
@@ -716,7 +696,7 @@ describe('Phase 1.2 Staging Integration — @EDGE_LicenceBot E2E, Poller, Notifi
     expect([s1, s2].filter((x) => x === null).length).toBe(1);
   });
 
-  it('escapes malicious and special-character Telegram display names once at HTML output boundary in /profile and menu:profile', async () => {
+  it('escapes malicious and special-character Telegram display names once at HTML output boundary in Bot V2', async () => {
     // 1. Direct unit check of escapeTelegramHtml covering &, <, >, ", '
     expect(escapeTelegramHtml(`A & B <tag attr="x"> 'quote'`)).toBe(
       'A &amp; B &lt;tag attr=&quot;x&quot;&gt; &#39;quote&#39;'
@@ -738,7 +718,15 @@ describe('Phase 1.2 Staging Integration — @EDGE_LicenceBot E2E, Poller, Notifi
       RATE_LIMIT_ENABLED: 'false',
     });
 
-    const app = createApiApp({ db, env, botClient });
+    const app = createApiApp({
+      db,
+      env,
+      botClient: {
+        sendMessage: (p) => botClient.sendMessage(p),
+        answerCallbackQuery: (p) => botClient.answerCallbackQuery(p),
+        getChatMember: async () => ({ ok: true, status: 'member' }),
+      },
+    });
     const server = http.createServer(app);
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
     const addr = server.address();
@@ -750,8 +738,8 @@ describe('Phase 1.2 Staging Integration — @EDGE_LicenceBot E2E, Poller, Notifi
       db.close();
     });
 
-    const sendWebhook = async (updateId: number, payload: Record<string, unknown>) => {
-      const res = await fetch(`${baseUrl}/api/v1/bot/webhook`, {
+    const sendV2Webhook = async (updateId: number, payload: Record<string, unknown>) => {
+      const res = await fetch(`${baseUrl}/api/v1/bot/v2/webhook`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -766,51 +754,35 @@ describe('Phase 1.2 Staging Integration — @EDGE_LicenceBot E2E, Poller, Notifi
       };
     };
 
-    // 2. Malicious HTML injection payload in first_name via /profile
+    // 2. Malicious HTML injection payload in first_name via Bot V2 /start
     const maliciousName = `<b>Admin</b><a href="https://evil.example">Click</a><script>alert('xss')</script>`;
-    const res1 = await sendWebhook(9001, {
+    const res1 = await sendV2Webhook(9001, {
       message: {
         message_id: 1,
         from: { id: 88990011, first_name: maliciousName, username: 'attacker_test', language_code: 'fa' },
         chat: { id: 88990011, type: 'private' },
-        text: '/profile',
+        text: '/start',
       },
     });
     expect(res1.reply?.parseMode).toBe('HTML');
-    expect(res1.reply?.text).toContain('<b>پروفایل کاربری</b>');
-    expect(res1.reply?.text).toContain('<code>88990011</code>');
     expect(res1.reply?.text).toContain(
-      'نام: &lt;b&gt;Admin&lt;/b&gt;&lt;a href=&quot;https://evil.example&quot;&gt;Click&lt;/a&gt;&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;'
+      '&lt;b&gt;Admin&lt;/b&gt;&lt;a href=&quot;https://evil.example&quot;&gt;Click&lt;/a&gt;&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;'
     );
     expect(res1.reply?.text).not.toContain('<script>');
     expect(res1.reply?.text).not.toContain('<a href=');
 
-    // 3. Special characters (&, quotes, angle brackets) via callback menu:profile + single-escape verification
+    // 3. Special characters (&, quotes, angle brackets) escaped once without double-escaping
     const specialName = `O'Reilly & "EDGE" <v1>`;
-    const res2 = await sendWebhook(9002, {
+    const res2 = await sendV2Webhook(9002, {
       callback_query: {
-        id: 'cb-profile-special-1',
+        id: 'cb-lang-special-1',
         from: { id: 88990022, first_name: specialName, language_code: 'en' },
-        data: 'menu:profile',
+        message: { message_id: 1, chat: { id: 88990022, type: 'private' } },
+        data: 'lang:set:en:88990022',
       },
     });
-    expect(res2.reply?.text).toContain('نام: O&#39;Reilly &amp; &quot;EDGE&quot; &lt;v1&gt;');
+    expect(res2.reply?.text).toContain('O&#39;Reilly &amp; &quot;EDGE&quot; &lt;v1&gt;');
     expect(res2.reply?.text).not.toContain('&amp;amp;');
     expect(res2.reply?.text).not.toContain('&amp;lt;');
-
-    // Repeat call for same user verifies raw value in SQLite is never double-escaped across invocations
-    const res3 = await sendWebhook(9003, {
-      message: {
-        message_id: 2,
-        from: { id: 88990022, first_name: specialName, language_code: 'en' },
-        chat: { id: 88990022, type: 'private' },
-        text: '/profile',
-      },
-    });
-    expect(res3.reply?.text).toContain('نام: O&#39;Reilly &amp; &quot;EDGE&quot; &lt;v1&gt;');
-    expect(res3.reply?.text).not.toContain('&amp;#39;');
-
-    const storedUser = new UserRepository(db).findByTelegramId('88990022');
-    expect(storedUser?.first_name).toBe(specialName);
   });
 });

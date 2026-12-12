@@ -8,11 +8,17 @@ import {
   TELEGRAM_BOT_HANDLE,
 } from '../shared/constants';
 import type { AdminRecord, AdminRole, UserRecord } from '../shared/types';
-import { EdgeBotRouter } from './bot/commands';
+import { createOperationalBotDataStore } from './bot/runtime/botDataStore';
+import {
+  evaluateMandatoryChannelGate,
+  REQUIRED_CHANNEL_URL,
+} from './bot/runtime/channelGate';
+import { BotRuntimeRouter } from './bot/runtime/router';
+import type { BotDataStore } from './bot/runtime/types';
+import { createSecureBotWebhookHandler } from './bot/runtime/webhookRuntime';
 import { TelegramBotApiClient, type TelegramBotTransport } from './bot/telegramClient';
-import { createTelegramWebhookHandler } from './bot/webhookHandler';
 import type { ServerEnv } from './config/env';
-import type { SqliteDb } from './db/connection';
+import { openDatabase, type SqliteDb } from './db/connection';
 import { AdminOperationError, AdminService } from './modules/admin/adminService';
 import { AuditService } from './modules/audit/auditService';
 import { LicenseError, LicenseService } from './modules/license/licenseService';
@@ -34,10 +40,17 @@ import {
 } from './security/rbac';
 import {
   deriveSessionSigningKey,
+  SessionSecretConfigError,
   signSessionToken,
+  validateSessionSecret,
   verifySessionToken,
 } from './security/sessionToken';
 import { verifyTelegramInitData } from './security/telegramAuth';
+import {
+  issueTrialMembershipAttestation,
+  TrialAttestationError,
+  validateEd25519AttestationSignerConfig,
+} from './security/trialAttestation';
 
 declare module 'express-serve-static-core' {
   interface Request {
@@ -53,6 +66,10 @@ export interface CreateApiAppOptions {
   env: ServerEnv;
   botClient?: TelegramBotTransport;
   rpcProvider?: PolygonRpcProvider;
+  botOperationalDb?: SqliteDb;
+  botDataStore?: BotDataStore;
+  webhookMaxBodyBytes?: number;
+  webhookHandlerTimeoutMs?: number;
 }
 
 function parseExtraPermissions(admin: AdminRecord | null | undefined): string[] {
@@ -70,7 +87,16 @@ export function createApiApp({
   env,
   botClient: injectedBotClient,
   rpcProvider: injectedRpcProvider,
+  botOperationalDb,
+  botDataStore: injectedBotDataStore,
+  webhookMaxBodyBytes,
+  webhookHandlerTimeoutMs,
 }: CreateApiAppOptions): express.Express {
+  // Fail closed at startup/app construction in production if SESSION_SECRET is missing, weak, or reused
+  if (env.NODE_ENV === 'production') {
+    validateSessionSecret(env.SESSION_SECRET, env.TELEGRAM_BOT_TOKEN);
+  }
+
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
@@ -127,10 +153,32 @@ export function createApiApp({
   });
 
   const adminService = new AdminService(db);
-  const botRouter = new EdgeBotRouter(db, paymentService, licenseService, env.APP_URL);
   const botClient: TelegramBotTransport | undefined =
     injectedBotClient ??
-    (env.TELEGRAM_BOT_TOKEN ? new TelegramBotApiClient(env.TELEGRAM_BOT_TOKEN) : undefined);
+    (env.TELEGRAM_BOT_TOKEN
+      ? new TelegramBotApiClient(env.TELEGRAM_BOT_TOKEN, {
+          timeoutMs: env.TELEGRAM_BOT_API_TIMEOUT_MS,
+        })
+      : undefined);
+
+  const resolvedBotDataStore: BotDataStore =
+    injectedBotDataStore ??
+    createOperationalBotDataStore({
+      operationalDb:
+        botOperationalDb ??
+        openDatabase(
+          env.NODE_ENV === 'test' &&
+            env.BOT_OPERATIONAL_DB_PATH === './data/edge_bot_operational.sqlite'
+            ? ':memory:'
+            : env.BOT_OPERATIONAL_DB_PATH
+        ),
+      botClient,
+    });
+
+  const runtimeBotRouter = new BotRuntimeRouter(resolvedBotDataStore, {
+    miniAppUrl: env.APP_URL,
+    botUsername: env.TELEGRAM_BOT_USERNAME,
+  });
 
   // Bootstrap explicitly configured Super Admin Telegram ID (never a hardcoded default)
   if (env.BOOTSTRAP_SUPER_ADMIN_TELEGRAM_ID) {
@@ -259,6 +307,19 @@ export function createApiApp({
         next();
         return;
       } catch (err) {
+        if (err instanceof SessionSecretConfigError) {
+          audit.record({
+            actorType: 'system',
+            actorId: 'auth_guard',
+            action: 'SESSION_SECRET_MISCONFIGURED',
+            entityType: 'security',
+            severity: 'critical',
+            metadata: { reason: err.code },
+            ipAddress: req.ip,
+          });
+          res.status(err.statusCode).json({ error: err.code });
+          return;
+        }
         audit.record({
           actorType: 'system',
           actorId: 'auth_guard',
@@ -330,6 +391,48 @@ export function createApiApp({
     res.status(401).json({ error: 'TELEGRAM_AUTH_REQUIRED' });
   };
 
+  const requireChannelMembership = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const telegramId = req.authUser?.telegram_id;
+      if (!telegramId) {
+        res.status(401).json({ error: 'TELEGRAM_AUTH_REQUIRED' });
+        return;
+      }
+
+      const decision = await evaluateMandatoryChannelGate({
+        telegramId,
+        channelGate: resolvedBotDataStore.channelGate,
+        audit: resolvedBotDataStore.audit,
+        bypassCache: false,
+        surface: 'api',
+      });
+
+      if (decision.allowed) {
+        next();
+        return;
+      }
+
+      if (decision.status === 'non_member') {
+        res.status(403).json({
+          error: 'CHANNEL_MEMBERSHIP_REQUIRED',
+          channel: decision.channel,
+          channelUrl: REQUIRED_CHANNEL_URL,
+          status: decision.status,
+        });
+        return;
+      }
+
+      res.status(503).json({
+        error: 'CHANNEL_VERIFICATION_UNAVAILABLE',
+        channel: decision.channel,
+        channelUrl: REQUIRED_CHANNEL_URL,
+        status: decision.status,
+      });
+    } catch (err) {
+      next(err);
+    }
+  };
+
   const requireAdminPermission = (permission: AdminPermission) => {
     return (req: Request, res: Response, next: NextFunction) => {
       const admin = req.authAdmin;
@@ -395,7 +498,7 @@ export function createApiApp({
   });
 
   // ==================== Single-Use Telegram initData -> Bearer Session Exchange ====================
-  app.post('/api/v1/auth/telegram', sensitiveWriteLimiter, (req, res) => {
+  app.post('/api/v1/auth/telegram', sensitiveWriteLimiter, async (req, res) => {
     const initData =
       req.header('x-telegram-init-data') ??
       (typeof (req.body as { initData?: unknown })?.initData === 'string'
@@ -403,6 +506,9 @@ export function createApiApp({
         : '');
 
     try {
+      // Fail closed before verifying/consuming single-use initData or touching external APIs
+      const signingKey = deriveSessionSigningKey(env.SESSION_SECRET, env.TELEGRAM_BOT_TOKEN);
+
       const verified = verifyTelegramInitData(initData, env.TELEGRAM_BOT_TOKEN, {
         maxAgeSeconds: env.TELEGRAM_INIT_DATA_MAX_AGE_SECONDS,
       });
@@ -442,7 +548,14 @@ export function createApiApp({
         return;
       }
 
-      const signingKey = deriveSessionSigningKey(env.SESSION_SECRET, env.TELEGRAM_BOT_TOKEN);
+      const channelDecision = await evaluateMandatoryChannelGate({
+        telegramId: user.telegram_id,
+        channelGate: resolvedBotDataStore.channelGate,
+        audit: resolvedBotDataStore.audit,
+        bypassCache: false,
+        surface: 'miniapp',
+      });
+
       const { token, expiresAt } = signSessionToken(
         { telegramId: user.telegram_id, userId: user.id, ttlSeconds: env.SESSION_TTL_SECONDS },
         signingKey
@@ -455,8 +568,27 @@ export function createApiApp({
         user,
         adminRole: admin?.role ?? null,
         permissions: getEffectivePermissions(admin?.role ?? null, parseExtraPermissions(admin)),
+        channelMembership: {
+          channel: channelDecision.channel,
+          status: channelDecision.status,
+          ownerBypass: channelDecision.ownerBypass,
+          checkedAtIso: channelDecision.checkedAtIso,
+        },
       });
     } catch (err) {
+      if (err instanceof SessionSecretConfigError) {
+        audit.record({
+          actorType: 'system',
+          actorId: 'auth_exchange',
+          action: 'SESSION_SECRET_MISCONFIGURED',
+          entityType: 'security',
+          severity: 'critical',
+          metadata: { reason: err.code },
+          ipAddress: req.ip,
+        });
+        res.status(err.statusCode).json({ error: err.code });
+        return;
+      }
       audit.record({
         actorType: 'system',
         actorId: 'auth_exchange',
@@ -471,25 +603,150 @@ export function createApiApp({
   });
 
   // ==================== Mini App Authenticated Routes ====================
-  app.get('/api/v1/me', requireAuth, (req, res) => {
-    const admin = req.authAdmin ?? null;
-    const phaseRow = db
-      .prepare(`SELECT value FROM system_settings WHERE key = 'system_phase'`)
-      .get() as { value: string } | undefined;
+  app.get('/api/v1/me', requireAuth, async (req, res, next) => {
+    try {
+      const admin = req.authAdmin ?? null;
+      const phaseRow = db
+        .prepare(`SELECT value FROM system_settings WHERE key = 'system_phase'`)
+        .get() as { value: string } | undefined;
 
-    res.json({
-      authenticated: true,
-      authMode: req.authMode,
-      phase: phaseRow?.value ?? 'PHASE_1_HARDENED',
-      paymentMode: env.PAYMENT_VERIFICATION_MODE,
-      licenseMode: env.LICENSE_ISSUANCE_MODE,
-      user: req.authUser,
-      adminRole: admin?.role ?? null,
-      permissions: getEffectivePermissions(admin?.role ?? null, parseExtraPermissions(admin)),
-    });
+      const channelDecision = await evaluateMandatoryChannelGate({
+        telegramId: req.authUser!.telegram_id,
+        channelGate: resolvedBotDataStore.channelGate,
+        audit: resolvedBotDataStore.audit,
+        bypassCache: false,
+        surface: 'miniapp',
+      });
+
+      res.json({
+        authenticated: true,
+        authMode: req.authMode,
+        phase: phaseRow?.value ?? 'PHASE_1_HARDENED',
+        paymentMode: env.PAYMENT_VERIFICATION_MODE,
+        licenseMode: env.LICENSE_ISSUANCE_MODE,
+        user: req.authUser,
+        adminRole: admin?.role ?? null,
+        permissions: getEffectivePermissions(admin?.role ?? null, parseExtraPermissions(admin)),
+        channelMembership: {
+          channel: channelDecision.channel,
+          status: channelDecision.status,
+          ownerBypass: channelDecision.ownerBypass,
+          checkedAtIso: channelDecision.checkedAtIso,
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
-  app.get('/api/v1/orders', requireAuth, (req, res) => {
+  app.post('/api/v1/channel-gate/verify', requireAuth, sensitiveWriteLimiter, async (req, res, next) => {
+    try {
+      const decision = await evaluateMandatoryChannelGate({
+        telegramId: req.authUser!.telegram_id,
+        channelGate: resolvedBotDataStore.channelGate,
+        audit: resolvedBotDataStore.audit,
+        bypassCache: true,
+        surface: 'miniapp',
+      });
+
+      res.json({
+        ok: decision.allowed,
+        channel: decision.channel,
+        status: decision.status,
+        ownerBypass: decision.ownerBypass,
+        checkedAtIso: decision.checkedAtIso,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/v1/trial/attestation', requireAuth, sensitiveWriteLimiter, async (req, res, next) => {
+    try {
+      if (req.authMode === 'phase0_preview') {
+        res.status(403).json({
+          error: 'TELEGRAM_AUTH_REQUIRED',
+          reason: 'PREVIEW_SESSION_NOT_ALLOWED_FOR_TRIAL_ATTESTATION',
+        });
+        return;
+      }
+
+      // Fail closed before external Telegram calls if Ed25519 signing config is absent or invalid
+      validateEd25519AttestationSignerConfig(
+        env.TRIAL_ATTESTATION_ED25519_PRIVATE_KEY_PEM,
+        env.TRIAL_ATTESTATION_KEY_ID
+      );
+
+      // Derive identity strictly from authenticated Telegram session (`req.authUser`), ignoring body claims.
+      // Always perform a fresh channel membership verification (`bypassCache: true`).
+      const decision = await evaluateMandatoryChannelGate({
+        telegramId: req.authUser!.telegram_id,
+        channelGate: resolvedBotDataStore.channelGate,
+        audit: resolvedBotDataStore.audit,
+        bypassCache: true,
+        surface: 'miniapp',
+      });
+
+      if (!decision.allowed) {
+        if (decision.status === 'non_member') {
+          res.status(403).json({
+            error: 'CHANNEL_MEMBERSHIP_REQUIRED',
+            channel: decision.channel,
+            channelUrl: REQUIRED_CHANNEL_URL,
+            status: decision.status,
+          });
+          return;
+        }
+
+        res.status(503).json({
+          error: 'CHANNEL_VERIFICATION_UNAVAILABLE',
+          channel: decision.channel,
+          channelUrl: REQUIRED_CHANNEL_URL,
+          status: decision.status,
+        });
+        return;
+      }
+
+      const issued = issueTrialMembershipAttestation({
+        telegramId: req.authUser!.telegram_id,
+        ownerBypass: decision.ownerBypass,
+        privateKeyPem: env.TRIAL_ATTESTATION_ED25519_PRIVATE_KEY_PEM,
+        keyId: env.TRIAL_ATTESTATION_KEY_ID,
+      });
+
+      audit.record({
+        actorType: 'user',
+        actorId: req.authUser!.telegram_id,
+        action: 'TRIAL_MEMBERSHIP_ATTESTATION_ISSUED',
+        entityType: 'channel_attestation',
+        entityId: issued.payload.jti.slice(0, 16),
+        severity: 'info',
+        metadata: {
+          channel: decision.channel,
+          kid: issued.payload.kid,
+          ownerBypass: decision.ownerBypass,
+          expiresAt: issued.expiresAtIso,
+        },
+        ipAddress: req.ip,
+      });
+
+      res.status(200).json({
+        ok: true,
+        attestation: issued.attestationToken,
+        channel: decision.channel,
+        kid: issued.payload.kid,
+        jti: issued.payload.jti,
+        issuedAt: issued.issuedAtIso,
+        expiresAt: issued.expiresAtIso,
+        ttlSeconds: issued.ttlSeconds,
+        ownerBypass: decision.ownerBypass,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/v1/orders', requireAuth, requireChannelMembership, (req, res) => {
     res.json({ orders: paymentService.listUserOrders(req.authUser!.id) });
   });
 
@@ -503,6 +760,7 @@ export function createApiApp({
   app.post(
     '/api/v1/orders',
     requireAuth,
+    requireChannelMembership,
     sensitiveWriteLimiter,
     withIdempotency('create_order'),
     (req, res, next) => {
@@ -528,6 +786,7 @@ export function createApiApp({
   app.post(
     '/api/v1/payments/submit-tx',
     requireAuth,
+    requireChannelMembership,
     sensitiveWriteLimiter,
     withIdempotency('submit_tx'),
     (req, res, next) => {
@@ -546,11 +805,11 @@ export function createApiApp({
     }
   );
 
-  app.get('/api/v1/payments', requireAuth, (req, res) => {
+  app.get('/api/v1/payments', requireAuth, requireChannelMembership, (req, res) => {
     res.json({ payments: paymentService.listUserPayments(req.authUser!.id) });
   });
 
-  app.get('/api/v1/licenses', requireAuth, (req, res) => {
+  app.get('/api/v1/licenses', requireAuth, requireChannelMembership, (req, res) => {
     res.json({
       licenses: licenseService.listUserLicenses(req.authUser!.id),
       subscriptions: licenseService.listUserSubscriptions(req.authUser!.id),
@@ -560,6 +819,7 @@ export function createApiApp({
   app.delete(
     '/api/v1/licenses/:licenseKey/devices/:fingerprint',
     requireAuth,
+    requireChannelMembership,
     sensitiveWriteLimiter,
     (req, res, next) => {
       try {
@@ -578,13 +838,14 @@ export function createApiApp({
   );
 
   // User Support Tickets & Notifications
-  app.get('/api/v1/support/tickets', requireAuth, (req, res) => {
+  app.get('/api/v1/support/tickets', requireAuth, requireChannelMembership, (req, res) => {
     res.json({ tickets: supportService.listUserTickets(req.authUser!.id) });
   });
 
   app.post(
     '/api/v1/support/tickets',
     requireAuth,
+    requireChannelMembership,
     sensitiveWriteLimiter,
     withIdempotency('create_ticket'),
     (req, res, next) => {
@@ -612,21 +873,32 @@ export function createApiApp({
     }
   );
 
-  app.get('/api/v1/notifications', requireAuth, (req, res) => {
+  app.get('/api/v1/notifications', requireAuth, requireChannelMembership, (req, res) => {
     res.json({ notifications: supportService.listUserNotifications(req.authUser!.id) });
   });
 
-  // ==================== Telegram Bot Webhook (Fail-Closed + Deduplicated) ====================
+  // ==================== Telegram Bot Webhook (Legacy Decommissioned + Bot V2 Active) ====================
+  // Phase 1.8.4.3.3 Security Closure: Legacy /api/v1/bot/webhook bypassed @AMIR_BTC_2024
+  // and accessed frozen legacy Express SQLite. Permanently unmounted (HTTP 410 Gone).
+  app.all('/api/v1/bot/webhook', (_req, res) => {
+    res.status(410).json({
+      ok: false,
+      error: 'LEGACY_BOT_WEBHOOK_DECOMMISSIONED',
+      replacement: '/api/v1/bot/v2/webhook',
+    });
+  });
+
   app.post(
-    '/api/v1/bot/webhook',
+    '/api/v1/bot/v2/webhook',
     webhookLimiter,
-    createTelegramWebhookHandler({
-      botRouter,
+    createSecureBotWebhookHandler({
+      botDataStore: resolvedBotDataStore,
+      botRouter: runtimeBotRouter,
       webhookSecret: env.TELEGRAM_WEBHOOK_SECRET,
-      idempotency,
-      audit,
       botClient,
       sendRepliesViaApi: env.TELEGRAM_BOT_SEND_ENABLED || Boolean(injectedBotClient),
+      maxBodyBytes: webhookMaxBodyBytes,
+      handlerTimeoutMs: webhookHandlerTimeoutMs ?? env.TELEGRAM_WEBHOOK_TIMEOUT_MS,
     })
   );
 
@@ -705,6 +977,8 @@ export function createApiApp({
   });
 
   // ==================== Restricted RBAC Admin Panel Routes ====================
+  app.use('/api/v1/admin', requireAuth, requireChannelMembership);
+
   app.get('/api/v1/admin/dashboard', requireAuth, requireAdminPermission('dashboard:read'), (_req, res) => {
     res.json({ summary: adminService.getDashboardSummary() });
   });
@@ -1021,7 +1295,9 @@ export function createApiApp({
       err instanceof PaymentError ||
       err instanceof LicenseError ||
       err instanceof AdminOperationError ||
-      err instanceof IdempotencyError
+      err instanceof IdempotencyError ||
+      err instanceof TrialAttestationError ||
+      err instanceof SessionSecretConfigError
     ) {
       res.status(err.statusCode).json({ error: err.code, message: err.message });
       return;
@@ -1029,6 +1305,16 @@ export function createApiApp({
 
     if (err instanceof Error && err.message === 'TICKET_NOT_FOUND') {
       res.status(404).json({ error: 'TICKET_NOT_FOUND' });
+      return;
+    }
+
+    const httpLikeErr = err as { type?: string; status?: number };
+    if (httpLikeErr?.type === 'entity.too.large' || httpLikeErr?.status === 413) {
+      res.status(413).json({ error: 'WEBHOOK_PAYLOAD_TOO_LARGE' });
+      return;
+    }
+    if (httpLikeErr?.type === 'entity.parse.failed' || (err instanceof SyntaxError && httpLikeErr?.status === 400)) {
+      res.status(400).json({ error: 'INVALID_JSON_PAYLOAD' });
       return;
     }
 

@@ -75,6 +75,12 @@ function makeSession(overrides?: Partial<AuthSessionResponse>): AuthSessionRespo
     },
     adminRole: null,
     permissions: [],
+    channelMembership: {
+      channel: '@AMIR_BTC_2024',
+      status: 'member',
+      ownerBypass: false,
+      checkedAtIso: '2026-12-10T10:00:00.000Z',
+    },
     ...overrides,
   };
 }

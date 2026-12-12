@@ -47,3 +47,18 @@ To avoid speculative architecture or unverified APIs, only officially documented
 | Polygon PoS RPC (Read-only receipt checks) | Public / Free RPC Tier | `$0 / month` |
 | Backend Runtime (Phase 0 Dev / Preview) | Local / AI Studio container | `$0 / month` |
 | **Total Phase 0 Cost** | **Zero paid services activated** | **`$0 / month`** |
+
+---
+
+## 5. Current Active Runtime & Removed Legacy Entry Points (Phase 1.8.4.3.4 Update)
+
+The Phase 0 audit above is preserved for historical transparency. As of Phase 1.8.4.3.4, the active runtime topology is:
+
+| Component | Path | Status | Authority / Role |
+| :--- | :--- | :--- | :--- |
+| Telegram Serverless Backend | `tgcloud/` | **ACTIVE** | Sole canonical commercial & identity SQLite database + RSA-2048 Trial signing + Ed25519 membership attestation verification |
+| Express Bot V2 & Attestation API | `src/server/app.ts`, `src/server/bot/runtime/` | **ACTIVE** | `POST /api/v1/bot/v2/webhook` (`BOT_OPERATIONAL_DB_PATH` only), `POST /api/v1/trial/attestation`, `@AMIR_BTC_2024` mandatory channel gate |
+| Cloudflare Gateway (`edge-license-gateway`) | `cloudflare-gateway/` | **ACTIVE** | Stateless HTTPS Android gateway (zero D1/R2/KV/DO bindings) |
+| Legacy Express Bot V1 Webhook | `POST /api/v1/bot/webhook` | **DECOMMISSIONED (410 Gone) / FILES REMOVED** | Returns `410 Gone` in Express; legacy `commands.ts` & `webhookHandler.ts` physically removed (Git history only) |
+| Obsolete Path B-1 D1 Worker | `cloudflare-worker/` (removed) | **REMOVED** | Physically deleted along with D1 migrations, `tests/pathB1.staging.test.ts`, and `docs/PATH_B1_ARCHITECTURE_AND_STAGING.md` (Git history only) |
+

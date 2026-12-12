@@ -12,6 +12,8 @@ export const BRAND_OWNER = 'AMIRBTC' as const;
 export const PRODUCT_NAME = 'EDGE by AMIRBTC' as const;
 export const TELEGRAM_BOT_HANDLE = '@EDGE_LicenceBot' as const;
 export const TELEGRAM_BOT_USERNAME = 'EDGE_LicenceBot' as const;
+export const OFFICIAL_CHANNEL_HANDLE = '@AMIR_BTC_2024' as const;
+export const OFFICIAL_CHANNEL_URL = 'https://t.me/AMIR_BTC_2024' as const;
 
 export const PAYMENT_NETWORK = {
   name: 'Polygon PoS',

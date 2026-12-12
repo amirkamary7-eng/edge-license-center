@@ -1,7 +1,6 @@
 import crypto from 'crypto';
 import http from 'http';
 import { afterEach, describe, expect, it } from 'vitest';
-import worker, { resetWorkerRateLimiterForTests } from '../cloudflare-worker/src/index';
 import { createApiApp } from '../src/server/app';
 import {
   TelegramBotApiClient,
@@ -32,7 +31,12 @@ async function startTestServer(
     RATE_LIMIT_ENABLED: 'false',
     ...envOverrides,
   });
-  const app = createApiApp({ db, env, botClient: options?.botClient });
+  const botClient: TelegramBotTransport = options?.botClient ?? {
+    sendMessage: async () => ({ ok: true, messageId: 1 }),
+    answerCallbackQuery: async () => ({ ok: true }),
+    getChatMember: async () => ({ ok: true, status: 'member' }),
+  };
+  const app = createApiApp({ db, env, botClient });
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
   const addr = server.address();
@@ -48,7 +52,7 @@ async function startTestServer(
   };
 }
 
-describe('Phase 1 Security Hardening, RBAC Matrix, Bot Transport & Cloudflare Worker Suite', () => {
+describe('Phase 1 Security Hardening, RBAC Matrix, Bot Transport & Gateway HMAC Suite', () => {
   const cleanups: Array<() => Promise<void>> = [];
 
   afterEach(async () => {
@@ -56,7 +60,6 @@ describe('Phase 1 Security Hardening, RBAC Matrix, Bot Transport & Cloudflare Wo
       const fn = cleanups.pop()!;
       await fn();
     }
-    resetWorkerRateLimiterForTests();
   });
 
   it('fails closed (503) when TELEGRAM_WEBHOOK_SECRET or GATEWAY_SHARED_SECRET are empty', async () => {
@@ -66,7 +69,14 @@ describe('Phase 1 Security Hardening, RBAC Matrix, Bot Transport & Cloudflare Wo
     });
     cleanups.push(srv.close);
 
-    const webhookRes = await fetch(`${srv.baseUrl}/api/v1/bot/webhook`, {
+    const legacyWebhookRes = await fetch(`${srv.baseUrl}/api/v1/bot/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ update_id: 1 }),
+    });
+    expect(legacyWebhookRes.status).toBe(410);
+
+    const webhookRes = await fetch(`${srv.baseUrl}/api/v1/bot/v2/webhook`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ update_id: 1 }),
@@ -118,7 +128,7 @@ describe('Phase 1 Security Hardening, RBAC Matrix, Bot Transport & Cloudflare Wo
     const botToken = '111222333:SESSION_TEST_TOKEN';
     const srv = await startTestServer({
       TELEGRAM_BOT_TOKEN: botToken,
-      SESSION_SECRET: 'test-session-secret-0123456789',
+      SESSION_SECRET: 'test-session-secret-0123456789abcdef',
     });
     cleanups.push(srv.close);
 
@@ -352,7 +362,7 @@ describe('Phase 1 Security Hardening, RBAC Matrix, Bot Transport & Cloudflare Wo
     expect(deactivateLastRes.status).toBe(409);
   });
 
-  it('handles Bot commands (/start@EDGE_LicenceBot, /renew, /upgrade, /ticket), deduplicates update_id, blocks banned users, and dispatches Bot API calls', async () => {
+  it('decommissions legacy Bot V1 webhook (410), routes Bot V2 commands safely with deduplication, and dispatches Bot API calls', async () => {
     const sentMessages: Array<{ chatId: number; text: string }> = [];
     const answeredCallbacks: string[] = [];
 
@@ -365,6 +375,7 @@ describe('Phase 1 Security Hardening, RBAC Matrix, Bot Transport & Cloudflare Wo
         answeredCallbacks.push(req.callbackQueryId);
         return { ok: true };
       },
+      getChatMember: async () => ({ ok: true, status: 'member' }),
     };
 
     const secret = 'bot-webhook-secret-phase1';
@@ -374,8 +385,31 @@ describe('Phase 1 Security Hardening, RBAC Matrix, Bot Transport & Cloudflare Wo
     );
     cleanups.push(srv.close);
 
-    const postUpdate = (payload: Record<string, unknown>) =>
-      fetch(`${srv.baseUrl}/api/v1/bot/webhook`, {
+    // 0. Legacy webhook returns 410 and never writes Express commercial tables
+    const legacyTicketRes = await fetch(`${srv.baseUrl}/api/v1/bot/webhook`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Telegram-Bot-Api-Secret-Token': secret,
+      },
+      body: JSON.stringify({
+        update_id: 5000,
+        message: {
+          message_id: 1,
+          from: { id: 910001, first_name: 'BotBuyer' },
+          chat: { id: 910001, type: 'private' },
+          text: '/ticket Bypass | Must not create ticket',
+        },
+      }),
+    });
+    expect(legacyTicketRes.status).toBe(410);
+    const ticketCount = (
+      srv.db.prepare('SELECT COUNT(*) AS cnt FROM support_tickets').get() as { cnt: number }
+    ).cnt;
+    expect(ticketCount).toBe(0);
+
+    const postV2Update = (payload: Record<string, unknown>) =>
+      fetch(`${srv.baseUrl}/api/v1/bot/v2/webhook`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -384,8 +418,8 @@ describe('Phase 1 Security Hardening, RBAC Matrix, Bot Transport & Cloudflare Wo
         body: JSON.stringify(payload),
       });
 
-    // 1. Bot mention normalized `/start@EDGE_LicenceBot` + Bot API sendMessage called
-    const startRes = await postUpdate({
+    // 1. Bot V2 mention normalized `/start@EDGE_LicenceBot` + Bot API sendMessage called
+    const startRes = await postV2Update({
       update_id: 5001,
       message: {
         message_id: 1,
@@ -396,10 +430,10 @@ describe('Phase 1 Security Hardening, RBAC Matrix, Bot Transport & Cloudflare Wo
     });
     expect(startRes.status).toBe(200);
     expect(sentMessages.length).toBe(1);
-    expect(sentMessages[0].text).toContain('@EDGE_LicenceBot');
+    expect(sentMessages[0].text).toContain('EDGE LICENSE CENTER');
 
     // 2. Duplicate update_id deduplicated cleanly (no duplicate reply dispatched)
-    const dupRes = await postUpdate({
+    const dupRes = await postV2Update({
       update_id: 5001,
       message: {
         message_id: 1,
@@ -412,73 +446,24 @@ describe('Phase 1 Security Hardening, RBAC Matrix, Bot Transport & Cloudflare Wo
     expect(((await dupRes.json()) as { duplicate?: boolean }).duplicate).toBe(true);
     expect(sentMessages.length).toBe(1);
 
-    // 3. /renew, /upgrade, /ticket commands + callback_query answerCallbackQuery
-    const renewRes = await postUpdate({
-      update_id: 50020,
-      message: {
-        message_id: 20,
-        from: { id: 910001, first_name: 'BotBuyer' },
-        chat: { id: 910001, type: 'private' },
-        text: '/renew',
-      },
-    });
-    expect(renewRes.status).toBe(200);
-
-    const upgradeRes = await postUpdate({
-      update_id: 50021,
-      message: {
-        message_id: 21,
-        from: { id: 910001, first_name: 'BotBuyer' },
-        chat: { id: 910001, type: 'private' },
-        text: '/upgrade',
-      },
-    });
-    expect(upgradeRes.status).toBe(200);
-
-    const ticketRes = await postUpdate({
-      update_id: 5002,
-      message: {
-        message_id: 2,
-        from: { id: 910001, first_name: 'BotBuyer' },
-        chat: { id: 910001, type: 'private' },
-        text: '/ticket USDC Transfer | Need help with Polygon USDC confirmation',
-      },
-    });
-    expect(ticketRes.status).toBe(200);
-    const ticketCount = (
-      srv.db.prepare('SELECT COUNT(*) AS cnt FROM support_tickets').get() as { cnt: number }
-    ).cnt;
-    expect(ticketCount).toBe(1);
-
-    const cbRes = await postUpdate({
+    // 3. Language selection callback triggers answerCallbackQuery and unlocks menu for member
+    const cbRes = await postV2Update({
       update_id: 5003,
       callback_query: {
         id: 'cb-query-777',
         from: { id: 910001, first_name: 'BotBuyer' },
-        data: 'menu:plans',
+        data: 'lang:set:en:910001',
         message: { message_id: 3, chat: { id: 910001, type: 'private' } },
       },
     });
     expect(cbRes.status).toBe(200);
     expect(answeredCallbacks).toContain('cb-query-777');
-
-    // 4. Banned user is blocked from creating orders via Bot
-    srv.db.prepare(`UPDATE users SET status = 'banned' WHERE telegram_id = '910001'`).run();
-    const bannedRes = await postUpdate({
-      update_id: 5004,
-      message: {
-        message_id: 4,
-        from: { id: 910001, first_name: 'BotBuyer' },
-        chat: { id: 910001, type: 'private' },
-        text: '/buy',
-      },
-    });
-    expect(bannedRes.status).toBe(200);
-    const bannedBody = (await bannedRes.json()) as { reply: { text: string } };
-    expect(bannedBody.reply.text).toContain('banned');
+    expect(
+      (srv.db.prepare('SELECT COUNT(*) AS cnt FROM support_tickets').get() as { cnt: number }).cnt
+    ).toBe(0);
   });
 
-  it('verifies Cloudflare Worker gateway HMAC signing, edge rate limiting (429), 413 payload cap, and backend verification', async () => {
+  it('enforces Express gateway HMAC signing verification', async () => {
     const gatewaySecret = 'worker-origin-hmac-secret-2026';
     const { privateKeyPem, publicKeyPem } = generateEphemeralRsaKeyPair();
     const srv = await startTestServer({
@@ -489,100 +474,48 @@ describe('Phase 1 Security Hardening, RBAC Matrix, Bot Transport & Cloudflare Wo
     });
     cleanups.push(srv.close);
 
-    // 1. Worker health
-    const healthRes = await worker.fetch(new Request('https://edge.worker/v1/health'), {});
-    expect(healthRes.status).toBe(200);
-
-    // 2. Worker fails closed (503) when unconfigured
-    const uncfgRes = await worker.fetch(
-      new Request('https://edge.worker/v1/license/validate', { method: 'POST', body: '{}' }),
-      {}
-    );
-    expect(uncfgRes.status).toBe(503);
-
-    // 3. Worker forwards signed HMAC request cleanly to Express backend
-    const workerEnv = {
-      ORIGIN_API_URL: srv.baseUrl,
-      GATEWAY_SHARED_SECRET: gatewaySecret,
-      RATE_LIMIT_MAX_PER_MIN: '3',
-    };
+    // 1. Express /api/v1/gateway/validate accepts validly HMAC-signed requests
     const payload = JSON.stringify({
       licenseKey: 'EDGE-1111-2222-3333-4444',
       deviceFingerprint: 'android-worker-fp-01',
     });
+    const nowTs = String(Math.floor(Date.now() / 1000));
+    const validSig = crypto
+      .createHmac('sha256', gatewaySecret)
+      .update(`${nowTs}.${payload}`)
+      .digest('hex');
 
-    const forwarded = await worker.fetch(
-      new Request('https://edge.worker/v1/license/validate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.10' },
-        body: payload,
-      }),
-      workerEnv
-    );
+    const forwarded = await fetch(`${srv.baseUrl}/api/v1/gateway/validate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Edge-Gateway-Secret': gatewaySecret,
+        'X-Edge-Timestamp': nowTs,
+        'X-Edge-Signature': validSig,
+        'X-Forwarded-Client-IP': '198.51.100.10',
+      },
+      body: payload,
+    });
     expect(forwarded.status).toBe(200);
     const forwardedJson = (await forwarded.json()) as { valid: boolean; reason: string };
     expect(forwardedJson.valid).toBe(false);
     expect(forwardedJson.reason).toBe('LICENSE_NOT_FOUND');
 
-    // 4. Tampered HMAC signature directly to backend rejected with 401
-    const nowTs = String(Math.floor(Date.now() / 1000));
+    // 3. Tampered HMAC signature directly to backend rejected with 401
     const badHmacRes = await fetch(`${srv.baseUrl}/api/v1/gateway/validate`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'X-Edge-Gateway-Secret': gatewaySecret,
         'X-Edge-Timestamp': nowTs,
-        'X-Edge-Signature': crypto.createHmac('sha256', 'wrong-key').update(`${nowTs}.${payload}`).digest('hex'),
+        'X-Edge-Signature': crypto
+          .createHmac('sha256', 'wrong-key')
+          .update(`${nowTs}.${payload}`)
+          .digest('hex'),
       },
       body: payload,
     });
     expect(badHmacRes.status).toBe(401);
-
-    // 5. Oversized payload rejected with 413 at Worker edge
-    const tooLarge = await worker.fetch(
-      new Request('https://edge.worker/v1/license/validate', {
-        method: 'POST',
-        headers: { 'CF-Connecting-IP': '198.51.100.11' },
-        body: 'x'.repeat(5000),
-      }),
-      workerEnv
-    );
-    expect(tooLarge.status).toBe(413);
-
-    // 6. Edge per-IP rate limit triggers 429 after RATE_LIMIT_MAX_PER_MIN (3) requests
-    for (let i = 0; i < 2; i++) {
-      await worker.fetch(
-        new Request('https://edge.worker/v1/license/validate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.10' },
-          body: payload,
-        }),
-        workerEnv
-      );
-    }
-    const rateLimited = await worker.fetch(
-      new Request('https://edge.worker/v1/license/validate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.10' },
-        body: payload,
-      }),
-      workerEnv
-    );
-    expect(rateLimited.status).toBe(429);
-
-    // 7. Upstream failure returns clean 502
-    const upstreamDown = await worker.fetch(
-      new Request('https://edge.worker/v1/license/validate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.99' },
-        body: payload,
-      }),
-      workerEnv,
-      async () => {
-        throw new Error('ECONNREFUSED');
-      }
-    );
-    expect(upstreamDown.status).toBe(502);
   });
 
   it('serializes TelegramBotApiClient sendMessage and answerCallbackQuery over mocked fetch transport', async () => {

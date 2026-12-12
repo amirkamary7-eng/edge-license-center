@@ -39,6 +39,7 @@ import {
   bytesToHex,
   constantTimeEqualAscii,
   normalizeSecretKeyBytes,
+  validateAttestationPublicKeyMap,
 } from '../lib/trialCrypto.js';
 import { auditLogs, requestNonces } from '../schema.js';
 import {
@@ -69,6 +70,7 @@ const CONFIG_ALLOWED_KEYS = new Set([
   'handoffHmacKeys',
   'trialRsaPrivateKeyPem',
   'trialRsaKeyId',
+  'attestationEd25519PublicKeys',
 ]);
 const CHALLENGE_HEX_64_REGEX = /^[0-9a-f]{64}$/;
 const RSA_KEY_ID_REGEX = /^[A-Za-z0-9_.-]{3,64}$/;
@@ -134,6 +136,7 @@ function extractNonSensitiveConfigStatus(existingConfig) {
       configVersion: 0,
       activeHmacKids: [],
       trialRsaKeyId: null,
+      activeAttestationKids: [],
       updatedAt: null,
       updatedByTelegramId: null,
     };
@@ -162,12 +165,25 @@ function extractNonSensitiveConfigStatus(existingConfig) {
     }
   }
 
+  let activeAttestationKids = [];
+  if (typeof existingConfig.TRIAL_ATTESTATION_ED25519_PUBLIC_KEYS_JSON === 'string') {
+    try {
+      const parsedAttMap = JSON.parse(existingConfig.TRIAL_ATTESTATION_ED25519_PUBLIC_KEYS_JSON);
+      if (parsedAttMap && typeof parsedAttMap === 'object' && !Array.isArray(parsedAttMap)) {
+        activeAttestationKids = Object.keys(parsedAttMap).sort();
+      }
+    } catch {
+      activeAttestationKids = [];
+    }
+  }
+
   return {
     provisioned: true,
     configVersion: existingConfig.configVersion,
     activeHmacKids,
     trialRsaKeyId:
       typeof existingConfig.TRIAL_RSA_KEY_ID === 'string' ? existingConfig.TRIAL_RSA_KEY_ID : null,
+    activeAttestationKids,
     updatedAt: typeof existingConfig.updatedAt === 'string' ? existingConfig.updatedAt : null,
     updatedByTelegramId:
       typeof existingConfig.updatedByTelegramId === 'string'
@@ -327,6 +343,7 @@ function validateAndNormalizeProvisionConfig(rawConfig) {
     activeHmacKids: Object.keys(normalizedHmacMap).sort((a, b) => Number(a) - Number(b)),
     trialRsaKeyId,
     rawRsaPem: rawConfig.trialRsaPrivateKeyPem,
+    rawAttestationPublicKeys: rawConfig.attestationEd25519PublicKeys,
   };
 }
 
@@ -587,7 +604,7 @@ export default async function adminProvisionSecrets(input = {}, ctx = {}) {
 
   // 5. Complete Cryptographic Validation of `input.config` BEFORE consuming the challenge or touching `kv`
   //    This guarantees that invalid configuration payloads never overwrite or corrupt the previous valid KV state.
-  const { normalizedHmacMap, activeHmacKids, trialRsaKeyId, rawRsaPem } =
+  const { normalizedHmacMap, activeHmacKids, trialRsaKeyId, rawRsaPem, rawAttestationPublicKeys } =
     validateAndNormalizeProvisionConfig(input.config);
 
   const rsaCheck = await validateRsa2048Pkcs8PrivateKey(rawRsaPem);
@@ -602,6 +619,24 @@ export default async function adminProvisionSecrets(input = {}, ctx = {}) {
       code: 'INVALID_TRIAL_RSA_PRIVATE_KEY',
       reason: rsaCheck.reason,
     });
+  }
+
+  let normalizedAttestationPublicKeyMap = null;
+  if (rawAttestationPublicKeys !== undefined) {
+    const attCheck = await validateAttestationPublicKeyMap(rawAttestationPublicKeys);
+    if (!attCheck.ok) {
+      await safeRecordAdminAudit(dbClient, {
+        actorId: callerTelegramId,
+        action: 'ADMIN_PROVISION_REJECTED_INVALID_ATTESTATION_PUBLIC_KEY',
+        metadata: { reason: attCheck.reason },
+        createdAt: nowIso,
+      });
+      throw new EndpointError('Ed25519 attestation SPKI public key validation failed.', {
+        code: 'INVALID_ATTESTATION_PUBLIC_KEYS',
+        reason: attCheck.reason,
+      });
+    }
+    normalizedAttestationPublicKeyMap = attCheck.normalizedMap;
   }
 
   // 6. Atomic Single-Statement One-Time Challenge Consumption (`DELETE ... RETURNING *`)
@@ -687,10 +722,25 @@ export default async function adminProvisionSecrets(input = {}, ctx = {}) {
 
   const nextConfigVersion = existingStatus.configVersion + 1;
 
+  // Preserve previously configured Ed25519 attestation public keys during HMAC/RSA-only rotations
+  // unless a new attestation public key map was explicitly supplied.
+  let finalAttestationKeysJson;
+  let activeAttestationKids = [];
+  if (normalizedAttestationPublicKeyMap) {
+    finalAttestationKeysJson = JSON.stringify(normalizedAttestationPublicKeyMap);
+    activeAttestationKids = Object.keys(normalizedAttestationPublicKeyMap).sort();
+  } else if (typeof existingConfig?.TRIAL_ATTESTATION_ED25519_PUBLIC_KEYS_JSON === 'string') {
+    finalAttestationKeysJson = existingConfig.TRIAL_ATTESTATION_ED25519_PUBLIC_KEYS_JSON;
+    activeAttestationKids = existingStatus.activeAttestationKids;
+  }
+
   const kvRecordToPersist = {
     HANDOFF_HMAC_KEYS_JSON: JSON.stringify(normalizedHmacMap),
     TRIAL_RSA_PRIVATE_KEY_PEM: rsaCheck.normalizedPem,
     TRIAL_RSA_KEY_ID: trialRsaKeyId,
+    ...(finalAttestationKeysJson
+      ? { TRIAL_ATTESTATION_ED25519_PUBLIC_KEYS_JSON: finalAttestationKeysJson }
+      : {}),
     configVersion: nextConfigVersion,
     updatedAt: nowIso,
     updatedByTelegramId: callerTelegramId,
@@ -724,6 +774,7 @@ export default async function adminProvisionSecrets(input = {}, ctx = {}) {
         ownerTelegramId: callerTelegramId,
         activeHmacKids,
         trialRsaKeyId,
+        activeAttestationKids,
         attemptedConfigVersion: nextConfigVersion,
         timestamp: nowIso,
         result: casConflictDetected ? 'FAILED_KV_CAS_CONFLICT' : 'FAILED_KV_WRITE',
@@ -744,7 +795,7 @@ export default async function adminProvisionSecrets(input = {}, ctx = {}) {
 
   // 8. Invalidate in-memory isolate cache (clears warm cache if sharing the same V8 isolate;
   //    other active isolates automatically converge within <= 60s via TRIAL_SECRETS_CACHE_TTL_MS
-  //    or immediately upon encountering a newly rotated HMAC `kid`).
+  //    or immediately upon encountering a newly rotated HMAC or Ed25519 attestation `kid`).
   clearTrialSecretsCache();
 
   // 9. Record strictly non-sensitive audit metadata in SQLite `audit_logs`
@@ -758,6 +809,7 @@ export default async function adminProvisionSecrets(input = {}, ctx = {}) {
       ownerTelegramId: callerTelegramId,
       activeHmacKids,
       trialRsaKeyId,
+      activeAttestationKids,
       configVersion: nextConfigVersion,
       timestamp: nowIso,
       result: 'SUCCESS',
@@ -771,6 +823,7 @@ export default async function adminProvisionSecrets(input = {}, ctx = {}) {
     ownerTelegramId: callerTelegramId,
     activeHmacKids,
     trialRsaKeyId,
+    activeAttestationKids,
     configVersion: nextConfigVersion,
     updatedAt: nowIso,
     cacheInvalidation: {

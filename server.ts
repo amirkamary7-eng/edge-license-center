@@ -2,6 +2,7 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { createApiApp } from './src/server/app';
+import { runBotOperationalMigrations } from './src/server/bot/runtime/operationalMigrations';
 import { TelegramBotApiClient } from './src/server/bot/telegramClient';
 import { env } from './src/server/config/env';
 import { openDatabase } from './src/server/db/connection';
@@ -10,25 +11,35 @@ import { BackgroundScheduler } from './src/server/jobs/scheduler';
 import { LicenseService } from './src/server/modules/license/licenseService';
 import { PaymentService } from './src/server/modules/payment/paymentService';
 import { PolygonRpcClient } from './src/server/modules/payment/polygonVerifier';
+import { validateSessionSecret } from './src/server/security/sessionToken';
 
 async function startServer() {
+  if (env.NODE_ENV === 'production') {
+    validateSessionSecret(env.SESSION_SECRET, env.TELEGRAM_BOT_TOKEN);
+  }
+
   const db = openDatabase(env.SQLITE_DB_PATH);
   const migrationResult = runMigrations(db);
+  const botOperationalDb = openDatabase(env.BOT_OPERATIONAL_DB_PATH);
+  const botMigrationResult = runBotOperationalMigrations(botOperationalDb);
   console.log(
     JSON.stringify({
       event: 'edge_license_center_boot',
       nodeEnv: env.NODE_ENV,
       sqlitePath: env.SQLITE_DB_PATH,
+      botOperationalDbPath: env.BOT_OPERATIONAL_DB_PATH,
       migrationsApplied: migrationResult.applied.length,
       migrationsTotal: migrationResult.totalAvailable,
       verifiedChecksums: migrationResult.verifiedChecksums,
+      botMigrationsApplied: botMigrationResult.applied.length,
+      botMigrationsTotal: botMigrationResult.totalAvailable,
       paymentMode: env.PAYMENT_VERIFICATION_MODE,
       licenseMode: env.LICENSE_ISSUANCE_MODE,
       schedulerEnabled: env.SCHEDULER_ENABLED,
     })
   );
 
-  const app = createApiApp({ db, env });
+  const app = createApiApp({ db, env, botOperationalDb });
 
   let scheduler: BackgroundScheduler | null = null;
   if (env.SCHEDULER_ENABLED) {
@@ -97,6 +108,7 @@ async function startServer() {
     scheduler?.stop();
     server.close(() => {
       db.close();
+      botOperationalDb.close();
       process.exit(0);
     });
   };

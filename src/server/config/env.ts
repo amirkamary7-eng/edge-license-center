@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import { z } from 'zod';
+import { validateSessionSecret } from '../security/sessionToken';
 
 const EnvSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
@@ -9,9 +10,12 @@ const EnvSchema = z.object({
   LICENSE_ISSUANCE_MODE: z.enum(['DRY_RUN', 'LIVE']).default('DRY_RUN'),
   SQLITE_DB_PATH: z.string().default('./data/edge_license_center.sqlite'),
   SQLITE_BACKUP_DIR: z.string().default('./data/backups'),
+  BOT_OPERATIONAL_DB_PATH: z.string().default('./data/edge_bot_operational.sqlite'),
   TELEGRAM_BOT_TOKEN: z.string().default(''),
   TELEGRAM_BOT_USERNAME: z.string().default('EDGE_LicenceBot'),
   TELEGRAM_WEBHOOK_SECRET: z.string().default(''),
+  TELEGRAM_BOT_API_TIMEOUT_MS: z.coerce.number().int().min(100).max(30000).default(8000),
+  TELEGRAM_WEBHOOK_TIMEOUT_MS: z.coerce.number().int().min(100).max(30000).default(10000),
   TELEGRAM_BOT_SEND_ENABLED: z
     .string()
     .default('false')
@@ -30,6 +34,8 @@ const EnvSchema = z.object({
   RSA_PRIVATE_KEY_PEM: z.string().default(''),
   RSA_PUBLIC_KEY_PEM: z.string().default(''),
   RSA_KEY_ID: z.string().default('edge-rsa-v1'),
+  TRIAL_ATTESTATION_ED25519_PRIVATE_KEY_PEM: z.string().default(''),
+  TRIAL_ATTESTATION_KEY_ID: z.string().default('edge-attest-ed25519-v1'),
   GATEWAY_SHARED_SECRET: z.string().default(''),
   RATE_LIMIT_ENABLED: z
     .string()
@@ -54,7 +60,20 @@ export type ServerEnv = z.infer<typeof EnvSchema>;
 
 export function loadEnv(overrides?: Partial<Record<keyof NodeJS.ProcessEnv, string>>): ServerEnv {
   const merged = { ...process.env, ...overrides };
-  return EnvSchema.parse(merged);
+  const parsed = EnvSchema.parse(merged);
+
+  // Strict fail-closed SESSION_SECRET validation:
+  // - In production: SESSION_SECRET is mandatory and must pass all strength & independence checks at startup.
+  // - In non-production: if explicitly supplied (non-empty), it must still pass all strength & independence checks.
+  //   If omitted in non-production, it stays empty (never falls back to TELEGRAM_BOT_TOKEN or generates a secret),
+  //   and any session-signing or Bearer verification path fails closed with 503 SESSION_SECRET_NOT_CONFIGURED.
+  if (parsed.NODE_ENV === 'production' || parsed.SESSION_SECRET.trim().length > 0) {
+    parsed.SESSION_SECRET = validateSessionSecret(parsed.SESSION_SECRET, parsed.TELEGRAM_BOT_TOKEN);
+  } else {
+    parsed.SESSION_SECRET = '';
+  }
+
+  return parsed;
 }
 
 export const env: ServerEnv = loadEnv();

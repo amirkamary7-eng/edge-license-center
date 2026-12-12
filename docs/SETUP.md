@@ -41,7 +41,7 @@ Embed the public key in the EDGE Android app for offline cryptographic verificat
   - Wire live Polygon PoS RPC polling/verification job for `tx_submitted` orders with >=30 confirmations.
   - Enable automated subscription issuance and Telegram Bot confirmation notifications after owner sign-off.
 - **Phase 2 — Production RSA Key Management & Android Gateway Deployment**:
-  - Provision RSA-2048 keypair in Secret Manager and deploy `cloudflare-worker/` via `wrangler deploy`.
+  - Provision RSA-2048 keypair in Secret Manager and deploy the stateless `cloudflare-gateway/` Worker via `wrangler deploy`.
   - Configure `ORIGIN_API_URL` and `GATEWAY_SHARED_SECRET` as encrypted Worker secrets.
   - Perform end-to-end validation test with EDGE Android staging build.
 - **Phase 3 — Hardening, Backups & Go-Live**:
