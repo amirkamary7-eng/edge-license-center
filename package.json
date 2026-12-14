@@ -45,5 +45,14 @@
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
     "@types/express": "^4.17.21"
-  }
+  },
+  "description": "Commercial license sales, Polygon PoS Native USDC payment verification, RSA-2048 signed license management, Telegram Bot (`@EDGE_LicenceBot`), Telegram Mini App, and RBAC Admin Panel for **EDGE by AMIRBTC**.",
+  "main": "index.js",
+  "directories": {
+    "doc": "docs",
+    "test": "tests"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC"
 }

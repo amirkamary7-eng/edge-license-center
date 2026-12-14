@@ -19,6 +19,7 @@ import type {
 import { apiClient, type FinancialReportResponse } from '../api';
 import { copy, type Locale } from '../i18n';
 import { ServerlessProvisioningCard } from './ServerlessProvisioningCard';
+import { AdminSyntheticProbesCard } from './AdminSyntheticProbesCard';
 
 type AdminTab =
   | 'overview'
@@ -35,12 +36,19 @@ type AdminTab =
 interface AdminViewProps {
   locale: Locale;
   adminRole: AdminRole | null;
+  initialTab?: AdminTab;
+  initialLoading?: boolean;
 }
 
-export function AdminView({ locale, adminRole }: AdminViewProps) {
+export function AdminView({
+  locale,
+  adminRole,
+  initialTab = 'overview',
+  initialLoading = true,
+}: AdminViewProps) {
   const t = copy[locale];
-  const [tab, setTab] = useState<AdminTab>('overview');
-  const [loading, setLoading] = useState(true);
+  const [tab, setTab] = useState<AdminTab>(initialTab);
+  const [loading, setLoading] = useState(initialLoading);
   const [error, setError] = useState<string | null>(null);
 
   const [summary, setSummary] = useState<AdminDashboardSummary | null>(null);
@@ -897,6 +905,9 @@ export function AdminView({ locale, adminRole }: AdminViewProps) {
 
               {/* Owner-Only Telegram Serverless Secret Provisioning Client */}
               {adminRole === 'super_admin' && <ServerlessProvisioningCard locale={locale} />}
+
+              {/* Owner-Only Synthetic Serverless Capability Probes */}
+              {adminRole === 'super_admin' && <AdminSyntheticProbesCard locale={locale} />}
 
               {/* Active Admins Table */}
               <section className="bg-[#0E1525] border border-[#1F2C47] rounded-xl overflow-hidden">

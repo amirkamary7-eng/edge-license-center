@@ -1,0 +1,16 @@
+{
+  // ============================================================================
+  // EDGE LICENSE CENTER by AMIRBTC — Phase 1.8.5.1.23.2
+  // REFERENCE PROBE SCHEDULE CONFIGURATION (DO NOT DEPLOY AUTOMATICALLY)
+  //
+  // Compatibility & Safety:
+  // - Root `tgcloud.jsonc` remains completely untouched.
+  // - Official `@tgcloud/cli` reads `tgcloud.jsonc` (never this reference file).
+  // - All schedules are DISABLED (`{}`) by default for P1-P5 and P6A-C/E/F.
+  // - P6D cron (`probeP6CronTick`) must NEVER activate automatically; it may
+  //   only be temporarily enabled under explicit owner authorization and must
+  //   be reverted back to `"schedules": {}` immediately after P6D completes.
+  // - Zero secrets or credentials may be stored in this file.
+  // ============================================================================
+  "schedules": {}
+}

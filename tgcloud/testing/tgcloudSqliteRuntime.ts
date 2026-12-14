@@ -89,9 +89,54 @@ export function text(name: string): ColumnBuilder {
   return new ColumnBuilder(name, 'TEXT');
 }
 
+export interface SqlFragment {
+  kind: 'sql';
+  text: string;
+  sql: string;
+  params: unknown[];
+}
+
+export function sql(strings: TemplateStringsArray, ...values: unknown[]): SqlFragment {
+  let text = '';
+  const params: unknown[] = [];
+  for (let i = 0; i < strings.length; i += 1) {
+    text += strings[i];
+    if (i < values.length) {
+      const val = values[i];
+      if (val && typeof val === 'object' && 'kind' in val && (val as ColumnDef).kind === 'column') {
+        text += `"${(val as ColumnDef).sqlName}"`;
+      } else if (
+        val &&
+        typeof val === 'object' &&
+        'kind' in val &&
+        (val as SqlFragment).kind === 'sql'
+      ) {
+        const frag = val as SqlFragment;
+        text += frag.text;
+        params.push(...frag.params);
+      } else {
+        text += '?';
+        params.push(val);
+      }
+    }
+  }
+  return { kind: 'sql', text, sql: text, params };
+}
+
+sql.raw = function rawSql(raw: string): SqlFragment {
+  return { kind: 'sql', text: raw, sql: raw, params: [] };
+};
+
+export interface TableConstraintDef {
+  kind: 'unique_constraint' | 'index_constraint' | 'unique_index_constraint';
+  name: string;
+  columns: string[];
+  whereClause?: string;
+}
+
 export function unique(name: string) {
   return {
-    on: (...cols: ColumnDef[]) => ({
+    on: (...cols: ColumnDef[]): TableConstraintDef => ({
       kind: 'unique_constraint' as const,
       name,
       columns: cols.map((c) => c.sqlName),
@@ -101,11 +146,30 @@ export function unique(name: string) {
 
 export function index(name: string) {
   return {
-    on: (...cols: ColumnDef[]) => ({
+    on: (...cols: ColumnDef[]): TableConstraintDef => ({
       kind: 'index_constraint' as const,
       name,
       columns: cols.map((c) => c.sqlName),
     }),
+  };
+}
+
+export function uniqueIndex(name: string) {
+  return {
+    on: (...cols: ColumnDef[]) => {
+      const baseDef: TableConstraintDef & { where: (frag: SqlFragment) => TableConstraintDef } = {
+        kind: 'unique_index_constraint',
+        name,
+        columns: cols.map((c) => c.sqlName),
+        where: (frag: SqlFragment): TableConstraintDef => ({
+          kind: 'unique_index_constraint',
+          name,
+          columns: cols.map((c) => c.sqlName),
+          whereClause: frag.text,
+        }),
+      };
+      return baseDef;
+    },
   };
 }
 
@@ -116,25 +180,14 @@ export function foreignKey(): never {
 export interface TableSchema {
   __tableName: string;
   __columns: Record<string, ColumnBuilder>;
-  __constraints: Array<{
-    kind: 'unique_constraint' | 'index_constraint';
-    name: string;
-    columns: string[];
-  }>;
+  __constraints: TableConstraintDef[];
   [prop: string]: unknown;
 }
 
 export function table(
   tableName: string,
   columns: Record<string, ColumnBuilder>,
-  extraBuilder?: (t: Record<string, ColumnBuilder>) => Record<
-    string,
-    {
-      kind: 'unique_constraint' | 'index_constraint';
-      name: string;
-      columns: string[];
-    }
-  >
+  extraBuilder?: (t: Record<string, ColumnBuilder>) => Record<string, TableConstraintDef>
 ): TableSchema {
   for (const [prop, col] of Object.entries(columns)) {
     col.tableName = tableName;
@@ -166,18 +219,43 @@ export function eq(col: ColumnDef, value: unknown): WhereCondition {
   };
 }
 
+function assertWhereCondition(cond: unknown): WhereCondition {
+  if (
+    !cond ||
+    typeof cond !== 'object' ||
+    ('kind' in cond && (cond as { kind?: unknown }).kind === 'sql') ||
+    typeof (cond as WhereCondition).sql !== 'string' ||
+    !Array.isArray((cond as WhereCondition).params)
+  ) {
+    throw new Error(
+      'TGCLOUD_SDK_ERROR: raw sql fragments inside and()/or()/where() are unverified in tgcloud query builders; use db.all(sql`...`) or db.run(sql`...`) instead.'
+    );
+  }
+  return cond as WhereCondition;
+}
+
 export function and(...conditions: WhereCondition[]): WhereCondition {
+  const validated = conditions.map(assertWhereCondition);
   return {
-    sql: `(${conditions.map((c) => c.sql).join(' AND ')})`,
-    params: conditions.flatMap((c) => c.params),
+    sql: `(${validated.map((c) => c.sql).join(' AND ')})`,
+    params: validated.flatMap((c) => c.params),
   };
 }
 
 export function or(...conditions: WhereCondition[]): WhereCondition {
+  const validated = conditions.map(assertWhereCondition);
   return {
-    sql: `(${conditions.map((c) => c.sql).join(' OR ')})`,
-    params: conditions.flatMap((c) => c.params),
+    sql: `(${validated.map((c) => c.sql).join(' OR ')})`,
+    params: validated.flatMap((c) => c.params),
   };
+}
+
+export function asc(col: ColumnDef): { col: ColumnDef; dir: 'ASC' } {
+  return { col, dir: 'ASC' };
+}
+
+export function desc(col: ColumnDef): { col: ColumnDef; dir: 'DESC' } {
+  return { col, dir: 'DESC' };
 }
 
 export class EndpointError extends Error {
@@ -216,10 +294,38 @@ function mapSqlRowToProps(
 
 export { table as sqliteTable };
 
-export function createTgcloudKvMock() {
+export type BaseTgcloudKvMock = {
+  __rawStore: Map<string, unknown>;
+  __deleteMethod: 'del' | 'delete';
+  get(key: string, _options?: { consistent?: boolean }): Promise<unknown>;
+  set(key: string, value: unknown): Promise<boolean>;
+  compareAndSwap(
+    key: string,
+    expected: unknown,
+    value: unknown
+  ): Promise<{ ok: boolean; value: unknown }>;
+};
+
+export type DelOnlyTgcloudKvMock = BaseTgcloudKvMock & {
+  __deleteMethod: 'del';
+  del(key: string): Promise<boolean>;
+};
+
+export type DeleteOnlyTgcloudKvMock = BaseTgcloudKvMock & {
+  __deleteMethod: 'delete';
+  delete(key: string): Promise<boolean>;
+};
+
+export function createTgcloudKvMock(options: { deleteMethod: 'delete' }): DeleteOnlyTgcloudKvMock;
+export function createTgcloudKvMock(options?: { deleteMethod?: 'del' }): DelOnlyTgcloudKvMock;
+export function createTgcloudKvMock(
+  options?: { deleteMethod?: 'del' | 'delete' }
+): DelOnlyTgcloudKvMock | DeleteOnlyTgcloudKvMock {
+  const deleteMethod = options?.deleteMethod ?? 'del';
   const store = new Map<string, unknown>();
-  return {
+  const base = {
     __rawStore: store,
+    __deleteMethod: deleteMethod,
     async get(key: string, _options?: { consistent?: boolean }): Promise<unknown> {
       if (typeof key !== 'string' || !key) {
         throw new TypeError('KV key must be a non-empty string');
@@ -233,12 +339,6 @@ export function createTgcloudKvMock() {
       }
       store.set(key, JSON.parse(JSON.stringify(value)));
       return true;
-    },
-    async del(key: string): Promise<boolean> {
-      return store.delete(key);
-    },
-    async delete(key: string): Promise<boolean> {
-      return store.delete(key);
     },
     async compareAndSwap(
       key: string,
@@ -269,9 +369,40 @@ export function createTgcloudKvMock() {
       return { ok: true, value: structuredClone(stored) };
     },
   };
+
+  // Strictly expose ONLY ONE delete method so tests never conceal kv.del vs kv.delete mismatches.
+  if (deleteMethod === 'delete') {
+    return {
+      ...base,
+      __deleteMethod: 'delete',
+      async delete(key: string): Promise<boolean> {
+        return store.delete(key);
+      },
+    };
+  }
+  return {
+    ...base,
+    __deleteMethod: 'del',
+    async del(key: string): Promise<boolean> {
+      return store.delete(key);
+    },
+  };
 }
 
-export const createTgcloudKvStore = createTgcloudKvMock;
+/**
+ * Legacy Trial test KV helper (strictly `kv.del` only, zero `kv.delete` alias) — preserves untouched `trial.test.ts`.
+ */
+export function createTgcloudKvStore(): DelOnlyTgcloudKvMock {
+  return createTgcloudKvMock({ deleteMethod: 'del' });
+}
+
+/**
+ * Strict KV store for synthetic probe tests matching documented `kv.delete(key)` only
+ * (does NOT expose `kv.del` alias).
+ */
+export function createStrictDocumentedKvStore(): DeleteOnlyTgcloudKvMock {
+  return createTgcloudKvMock({ deleteMethod: 'delete' });
+}
 
 export function createTgcloudSqliteClient(sqlite: Database.Database) {
   // Step 1.1 Requirement: strictly enable PRAGMA foreign_keys = ON
@@ -337,6 +468,11 @@ export function createTgcloudSqliteClient(sqlite: Database.Database) {
             sqlite.exec(
               `CREATE UNIQUE INDEX IF NOT EXISTS "${constraint.name}" ON "${tbl.__tableName}" (${colsSql});`
             );
+          } else if (constraint.kind === 'unique_index_constraint') {
+            const whereSql = constraint.whereClause ? ` WHERE ${constraint.whereClause}` : '';
+            sqlite.exec(
+              `CREATE UNIQUE INDEX IF NOT EXISTS "${constraint.name}" ON "${tbl.__tableName}" (${colsSql})${whereSql};`
+            );
           } else {
             sqlite.exec(
               `CREATE INDEX IF NOT EXISTS "${constraint.name}" ON "${tbl.__tableName}" (${colsSql});`
@@ -347,43 +483,58 @@ export function createTgcloudSqliteClient(sqlite: Database.Database) {
     },
 
     insert(tbl: TableSchema) {
-      let rowValues: Record<string, unknown> = {};
+      let rowsToInsert: Record<string, unknown>[] = [];
       let ignoreConflict = false;
       let withReturning = false;
 
       const executeInsert = () => {
-        const sqlColNames: string[] = [];
-        const placeholders: string[] = [];
-        const bindValues: unknown[] = [];
+        const returnedRows: Array<Record<string, unknown>> = [];
+        let totalChanges = 0;
+        let lastRowid = 0;
 
-        for (const [prop, col] of Object.entries(tbl.__columns)) {
-          if (rowValues[prop] !== undefined) {
-            sqlColNames.push(`"${col.sqlName}"`);
-            placeholders.push('?');
-            bindValues.push(rowValues[prop]);
+        for (const rowValues of rowsToInsert) {
+          const sqlColNames: string[] = [];
+          const placeholders: string[] = [];
+          const bindValues: unknown[] = [];
+
+          for (const [prop, col] of Object.entries(tbl.__columns)) {
+            if (rowValues[prop] !== undefined) {
+              sqlColNames.push(`"${col.sqlName}"`);
+              placeholders.push('?');
+              bindValues.push(rowValues[prop]);
+            }
+          }
+
+          const conflictClause = ignoreConflict ? ' ON CONFLICT DO NOTHING' : '';
+          const returningClause = withReturning ? ' RETURNING *' : '';
+          const q = `INSERT INTO "${tbl.__tableName}" (${sqlColNames.join(', ')}) VALUES (${placeholders.join(', ')})${conflictClause}${returningClause}`;
+
+          const stmt = sqlite.prepare(q);
+          if (withReturning) {
+            const rows = stmt.all(...bindValues) as Array<Record<string, unknown>>;
+            for (const r of rows) {
+              returnedRows.push(mapSqlRowToProps(tbl, r));
+            }
+          } else {
+            const info = stmt.run(...bindValues);
+            totalChanges += info.changes;
+            lastRowid = Number(info.lastInsertRowid);
           }
         }
 
-        const conflictClause = ignoreConflict ? ' ON CONFLICT DO NOTHING' : '';
-        const returningClause = withReturning ? ' RETURNING *' : '';
-        const sql = `INSERT INTO "${tbl.__tableName}" (${sqlColNames.join(', ')}) VALUES (${placeholders.join(', ')})${conflictClause}${returningClause}`;
-
-        const stmt = sqlite.prepare(sql);
         if (withReturning) {
-          const rows = stmt.all(...bindValues) as Array<Record<string, unknown>>;
-          return rows.map((r) => mapSqlRowToProps(tbl, r));
+          return returnedRows;
         }
-        const info = stmt.run(...bindValues);
         return {
-          rowsAffected: info.changes,
-          lastInsertRowid: Number(info.lastInsertRowid),
+          rowsAffected: totalChanges,
+          lastInsertRowid: lastRowid,
           rows: [],
         };
       };
 
       const builder = {
-        values(vals: Record<string, unknown>) {
-          rowValues = vals;
+        values(vals: Record<string, unknown> | Record<string, unknown>[]) {
+          rowsToInsert = Array.isArray(vals) ? vals : [vals];
           return builder;
         },
         onConflictDoNothing() {
@@ -413,15 +564,19 @@ export function createTgcloudSqliteClient(sqlite: Database.Database) {
     select() {
       let targetTable: TableSchema | null = null;
       let whereCond: WhereCondition | null = null;
+      let orderClause: { col: ColumnDef; dir: 'ASC' | 'DESC' } | null = null;
 
       const runAll = () => {
         if (!targetTable) {
           throw new Error('SELECT_MISSING_TABLE');
         }
         const whereClause = whereCond ? ` WHERE ${whereCond.sql}` : '';
-        const sql = `SELECT * FROM "${targetTable.__tableName}"${whereClause}`;
+        const orderSql = orderClause
+          ? ` ORDER BY "${orderClause.col.sqlName}" ${orderClause.dir}`
+          : '';
+        const q = `SELECT * FROM "${targetTable.__tableName}"${whereClause}${orderSql}`;
         const rows = sqlite
-          .prepare(sql)
+          .prepare(q)
           .all(...(whereCond ? whereCond.params : [])) as Array<Record<string, unknown>>;
         return rows.map((r) => mapSqlRowToProps(targetTable!, r));
       };
@@ -433,6 +588,10 @@ export function createTgcloudSqliteClient(sqlite: Database.Database) {
         },
         where(cond: WhereCondition) {
           whereCond = cond;
+          return builder;
+        },
+        orderBy(ord: { col: ColumnDef; dir: 'ASC' | 'DESC' }) {
+          orderClause = ord;
           return builder;
         },
         async all() {
@@ -510,21 +669,40 @@ export function createTgcloudSqliteClient(sqlite: Database.Database) {
     update(tbl: TableSchema) {
       let updateValues: Record<string, unknown> = {};
       let whereCond: WhereCondition | null = null;
+      let withReturning = false;
 
       const executeUpdate = () => {
         const setParts: string[] = [];
         const bindValues: unknown[] = [];
         for (const [prop, col] of Object.entries(tbl.__columns)) {
           if (updateValues[prop] !== undefined) {
+            const val = updateValues[prop];
+            if (
+              val &&
+              typeof val === 'object' &&
+              'kind' in val &&
+              (val as SqlFragment).kind === 'sql'
+            ) {
+              throw new Error(
+                'TGCLOUD_SDK_ERROR: raw sql fragments inside update().set() are unverified in tgcloud; use db.all(sql`UPDATE ... RETURNING *`) instead.'
+              );
+            }
             setParts.push(`"${col.sqlName}" = ?`);
-            bindValues.push(updateValues[prop]);
+            bindValues.push(val);
           }
         }
         const whereClause = whereCond ? ` WHERE ${whereCond.sql}` : '';
-        const sql = `UPDATE "${tbl.__tableName}" SET ${setParts.join(', ')}${whereClause}`;
-        const info = sqlite
-          .prepare(sql)
-          .run(...bindValues, ...(whereCond ? whereCond.params : []));
+        const returningClause = withReturning ? ' RETURNING *' : '';
+        const q = `UPDATE "${tbl.__tableName}" SET ${setParts.join(', ')}${whereClause}${returningClause}`;
+        const stmt = sqlite.prepare(q);
+        if (withReturning) {
+          const rows = stmt.all(
+            ...bindValues,
+            ...(whereCond ? whereCond.params : [])
+          ) as Array<Record<string, unknown>>;
+          return rows.map((r) => mapSqlRowToProps(tbl, r));
+        }
+        const info = stmt.run(...bindValues, ...(whereCond ? whereCond.params : []));
         return {
           rowsAffected: info.changes,
           lastInsertRowid: 0,
@@ -539,6 +717,10 @@ export function createTgcloudSqliteClient(sqlite: Database.Database) {
         },
         where(cond: WhereCondition) {
           whereCond = cond;
+          return builder;
+        },
+        returning() {
+          withReturning = true;
           return builder;
         },
         async run() {
@@ -556,16 +738,86 @@ export function createTgcloudSqliteClient(sqlite: Database.Database) {
 
       return builder;
     },
+
+    async run(frag: SqlFragment) {
+      const stmt = sqlite.prepare(frag.text);
+      return stmt.run(...frag.params);
+    },
+
+    async all(frag: SqlFragment) {
+      const stmt = sqlite.prepare(frag.text);
+      if (stmt.reader) {
+        return stmt.all(...frag.params);
+      }
+      stmt.run(...frag.params);
+      return [];
+    },
+
+    async transaction<T>(fn: (tx: any) => Promise<T>): Promise<T> {
+      sqlite.exec('BEGIN IMMEDIATE');
+      try {
+        const result = await fn(this);
+        sqlite.exec('COMMIT');
+        return result;
+      } catch (err) {
+        try {
+          sqlite.exec('ROLLBACK');
+        } catch {
+          // Ignore if already rolled back
+        }
+        throw err;
+      }
+    },
   };
 }
 
 const defaultMemoryDb = new Database(':memory:');
-let activeSdkDb: Record<string, unknown> = createTgcloudSqliteClient(defaultMemoryDb);
-let activeSdkKv: Record<string, unknown> = createTgcloudKvMock();
+let activeSdkDb: object = createTgcloudSqliteClient(defaultMemoryDb);
+let activeSdkKv: object = createTgcloudKvMock();
+
+export const enqueuedTestTasks: Array<{ taskName: string; payload: unknown; options?: unknown }> = [];
+
+export function clearEnqueuedTestTasks(): void {
+  enqueuedTestTasks.length = 0;
+}
+
+export const tasks = {
+  async enqueue(taskName: string, payload: unknown, options?: unknown): Promise<void> {
+    enqueuedTestTasks.push({ taskName, payload, options });
+  },
+};
+
+export type TestSdkFetchHandler = (
+  url: string,
+  options?: { method?: string; headers?: Record<string, string>; body?: string; redirect?: string }
+) => Promise<{
+  ok: boolean;
+  status: number;
+  url?: string;
+  redirected?: boolean;
+  text: () => Promise<string>;
+  json?: () => Promise<unknown>;
+}>;
+
+let activeSdkFetchHandler: TestSdkFetchHandler | null = null;
+
+export function setActiveTestSdkFetchHandler(handler: TestSdkFetchHandler | null): void {
+  activeSdkFetchHandler = handler;
+}
+
+export async function fetch(
+  url: string,
+  options?: { method?: string; headers?: Record<string, string>; body?: string; redirect?: string }
+) {
+  if (!activeSdkFetchHandler) {
+    throw new Error('LOCAL_TEST_SDK_FETCH_BLOCKED: Live outbound network calls are disabled in local tests.');
+  }
+  return activeSdkFetchHandler(url, options);
+}
 
 export function setActiveTestSdkRuntime(runtime: {
-  db?: Record<string, unknown>;
-  kv?: Record<string, unknown>;
+  db?: object;
+  kv?: object;
 }): void {
   if (runtime.db) {
     activeSdkDb = runtime.db;
@@ -588,4 +840,5 @@ export const kv = new Proxy({} as ReturnType<typeof createTgcloudKvMock>, {
     return typeof value === 'function' ? value.bind(activeSdkKv) : value;
   },
 });
+
 
