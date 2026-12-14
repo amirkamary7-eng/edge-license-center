@@ -53,6 +53,7 @@ import {
   SDK_COMPATIBILITY_MANIFEST,
   assertSyntheticRunId,
   deleteSyntheticKvKey,
+  isKvNotFoundError,
   isKvRateLimitedError,
   nowClock,
   serializeSafeError,
@@ -225,6 +226,29 @@ function makeError(code, status, message, extra = {}) {
     status,
     message,
     ...extra,
+  });
+}
+
+function isRateLimitedProbeResult(result) {
+  return (
+    result?.errorKind === 'RATE_LIMITED' ||
+    isKvRateLimitedError(result?.error) ||
+    String(result?.error?.code || '').toUpperCase() === 'RATE_LIMITED'
+  );
+}
+
+function throwIncompleteCleanupError({ runId, probe, cleanedProbes, failedResult, fallbackPrefix }) {
+  const rateLimited = isRateLimitedProbeResult(failedResult);
+  const errorCode = rateLimited ? 'CLEANUP_INCOMPLETE_RATE_LIMITED' : 'CLEANUP_INCOMPLETE_KV_ERROR';
+  const httpStatus = rateLimited ? 429 : 503;
+  const fallbackMessage = rateLimited
+    ? `${fallbackPrefix} was rate-limited and remains incomplete.`
+    : `${fallbackPrefix} encountered a KV error and remains incomplete.`;
+  throw makeError(errorCode, httpStatus, failedResult?.error?.message || fallbackMessage, {
+    runId,
+    probe,
+    cleaned: false,
+    cleanedProbes,
   });
 }
 
@@ -1150,30 +1174,34 @@ export function createAdminSyntheticProbesHandler(deps = {}) {
         cleanedProbes.P5 = await runProbeP5({ runId, action: 'cleanup' }, probeDeps);
         cleanedProbes.P6 = await runProbeP6({ runId, action: 'cleanup' }, probeDeps);
         cleanedProbes.BACKUP = await runProbeBackup({ runId, action: 'cleanup' }, probeDeps);
-        if (cleanedProbes.P6?.cleaned === false || cleanedProbes.BACKUP?.cleaned === false) {
-          const incompleteMessage =
-            (cleanedProbes.P6?.cleaned === false && cleanedProbes.P6?.error?.message) ||
-            (cleanedProbes.BACKUP?.cleaned === false && cleanedProbes.BACKUP?.error?.message) ||
-            'Synthetic probe KV cleanup was rate-limited and remains incomplete.';
-          throw makeError('CLEANUP_INCOMPLETE_RATE_LIMITED', 429, incompleteMessage, {
+        const incompleteAllResults = [cleanedProbes.P6, cleanedProbes.BACKUP].filter(
+          (res) => res?.cleaned === false
+        );
+        if (incompleteAllResults.length > 0) {
+          const primaryFailure =
+            incompleteAllResults.find((res) => isRateLimitedProbeResult(res)) ||
+            incompleteAllResults[0];
+          throwIncompleteCleanupError({
             runId,
             probe,
-            cleaned: false,
             cleanedProbes,
+            failedResult: primaryFailure,
+            fallbackPrefix: 'Synthetic probe KV cleanup',
           });
         }
         // Remove all remaining synthetic control records (worker_slots, summaries, challenges) for this runId
         for (const [, tableObj] of SYNTHETIC_TABLE_OBJECTS) {
           await db.delete(tableObj).where(eq(tableObj.runId, runId));
         }
-        // Consistent KV check for synthetic P6D arming key cleanup (fail closed with sanitized 429 on RATE_LIMITED)
+        // Consistent KV check for synthetic P6D arming key cleanup (fail closed on any non-NOT_FOUND KV error)
         try {
           const armed = await kv.get('stg:p6d:active_run_id', { consistent: true });
           if (armed === runId) {
             await deleteSyntheticKvKey(kv, 'stg:p6d:active_run_id');
           }
         } catch (err) {
-          if (isKvRateLimitedError(err)) {
+          if (!isKvNotFoundError(err)) {
+            const rateLimited = isKvRateLimitedError(err);
             const safeErr = serializeSafeError(err);
             cleanedProbes.P6D_ARMING_KEY = {
               probe: 'P6D',
@@ -1181,38 +1209,29 @@ export function createAdminSyntheticProbesHandler(deps = {}) {
               runId,
               cleaned: false,
               passed: false,
+              errorKind: rateLimited ? 'RATE_LIMITED' : 'KV_ERROR',
               error: safeErr,
             };
-            throw makeError(
-              'CLEANUP_INCOMPLETE_RATE_LIMITED',
-              429,
-              safeErr.message ||
-                'Synthetic P6D arming-key KV cleanup was rate-limited and remains incomplete.',
-              {
-                runId,
-                probe,
-                cleaned: false,
-                cleanedProbes,
-              }
-            );
+            throwIncompleteCleanupError({
+              runId,
+              probe,
+              cleanedProbes,
+              failedResult: cleanedProbes.P6D_ARMING_KEY,
+              fallbackPrefix: 'Synthetic P6D arming-key KV cleanup',
+            });
           }
-          // ignore missing KV key
+          // Verified missing KV key: treat as already absent
         }
       } else {
         cleanedProbes[probe] = await dispatchProbe(probe, 'cleanup', runId, {}, probeDeps);
         if (cleanedProbes[probe]?.cleaned === false) {
-          throw makeError(
-            'CLEANUP_INCOMPLETE_RATE_LIMITED',
-            429,
-            cleanedProbes[probe]?.error?.message ||
-              `Synthetic ${probe} cleanup was rate-limited and remains incomplete.`,
-            {
-              runId,
-              probe,
-              cleaned: false,
-              cleanedProbes,
-            }
-          );
+          throwIncompleteCleanupError({
+            runId,
+            probe,
+            cleanedProbes,
+            failedResult: cleanedProbes[probe],
+            fallbackPrefix: `Synthetic ${probe} cleanup`,
+          });
         }
         // P2 Fix #10: Also remove run_summary, worker_slot, challenge, and batch_challenge rows for this probe+runId
         await db.run(
@@ -1258,6 +1277,29 @@ export function createAdminSyntheticProbesHandler(deps = {}) {
         },
         probeDeps
       );
+      if (action === 'backup_seed' && result?.cleaned === false && result?.seeded === false) {
+        const rateLimited = isRateLimitedProbeResult(result);
+        const errorCode = rateLimited
+          ? 'CLEANUP_INCOMPLETE_RATE_LIMITED'
+          : 'CLEANUP_INCOMPLETE_KV_ERROR';
+        const httpStatus = rateLimited ? 429 : 503;
+        throw makeError(
+          errorCode,
+          httpStatus,
+          result.error?.message ||
+            (rateLimited
+              ? 'Synthetic backup pre-cleanup before seeding was rate-limited and remains incomplete.'
+              : 'Synthetic backup pre-cleanup before seeding encountered a KV error and remains incomplete.'),
+          {
+            runId,
+            probe: 'BACKUP',
+            action,
+            seeded: false,
+            cleaned: false,
+            result,
+          }
+        );
+      }
       await persistCompactRunSummary(db, {
         runId,
         ownerTelegramId,

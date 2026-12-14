@@ -26,6 +26,7 @@ import {
   SDK_COMPATIBILITY_MANIFEST,
   analyzeConcurrencyIntervals,
   assertSafeHttpsExternalUrl,
+  isKvNotFoundError,
   isSqliteUniqueConstraintError,
   nowMonotonicSample,
   roundDurationMs,
@@ -3149,8 +3150,33 @@ describe('Phase 1.8.5.1.23.5 — Owner-Authenticated Synthetic Probe Infrastruct
     expect(p6dDelErr.parameters?.cleanedProbes?.P6D_ARMING_KEY?.cleaned).toBe(false);
     expect(p6dDelErr.parameters?.cleanedProbes?.P6D_ARMING_KEY?.error?.code).toBe('RATE_LIMITED');
 
-    // 38e. probe: 'ALL' cleanup with P6 KV read failure preserves completed probes and halts DB wipe
+    // 38e. probe: 'ALL' cleanup with P6 KV read failure preserves completed probes and halts full DB wipe
     const runAllP6Fail = 'stg_p246_all_p6fail';
+    // Pre-seed synthetic control & event rows that ONLY the full DB wipe loop would delete
+    const canaryIso = new Date(nowSec * 1000).toISOString();
+    sqlite
+      .prepare(
+        `INSERT INTO stg_probe_control (id, run_id, kind, item_key, owner_telegram_id, probe, status, payload_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        `${runAllP6Fail}:run_summary:audit_canary`,
+        runAllP6Fail,
+        'run_summary',
+        'audit_canary',
+        String(ConfiguredBackendOwnerTelegramId),
+        'P1',
+        'passed',
+        '{"canary":true}',
+        canaryIso,
+        canaryIso
+      );
+    sqlite
+      .prepare(
+        `INSERT INTO stg_probe_events (run_id, kind, step_key, payload_json, created_at)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(runAllP6Fail, 'audit_canary', 'step_canary_1', '{"canary":true}', canaryIso);
     const epAllP6Fail = createAdminSyntheticProbesHandler({
       db,
       kv: p6ReadRlKv,
@@ -3174,6 +3200,15 @@ describe('Phase 1.8.5.1.23.5 — Owner-Authenticated Synthetic Probe Infrastruct
     expect(allP6FailErr.parameters?.cleanedProbes?.P6?.cleaned).toBe(false);
     expect(allP6FailErr.parameters?.cleanedProbes?.P6?.passed).toBe(false);
     expect(allP6FailErr.parameters?.cleanedProbes?.BACKUP?.cleaned).toBe(true);
+    // Prove the full DB wipe loop did NOT execute after P6 cleanup failed closed
+    const survivingSummaryRows = sqlite
+      .prepare('SELECT id FROM stg_probe_control WHERE run_id = ? AND kind = ?')
+      .all(runAllP6Fail, 'run_summary');
+    const survivingEventRows = sqlite
+      .prepare('SELECT id FROM stg_probe_events WHERE run_id = ? AND kind = ?')
+      .all(runAllP6Fail, 'audit_canary');
+    expect(survivingSummaryRows.length).toBe(1);
+    expect(survivingEventRows.length).toBe(1);
 
     // 38f. backup_seed pre-cleanup RATE_LIMITED returns sanitized fail-closed result and does NOT seed;
     // unrelated errors are NOT swallowed or misclassified as RATE_LIMITED
@@ -3248,5 +3283,454 @@ describe('Phase 1.8.5.1.23.5 — Owner-Authenticated Synthetic Probe Infrastruct
     await expect(
       runProbeBackup({ runId: runSeedRl, action: 'backup_seed' }, { db: failingDb, kv: kvStore })
     ).rejects.toThrow('SQLITE_IOERR_SIMULATED');
+  });
+
+  // ==========================================================================
+  // Phase 1.8.5.1.24.8 — KV Error Classification & False-Success Elimination
+  // ==========================================================================
+
+  it('39. Phase 1.8.5.1.24.8: classifies NOT_FOUND strictly, fails closed with HTTP 503 on unrelated KV errors across P6/P6D/BACKUP, and enforces HTTP 429 on endpoint backup_seed', async () => {
+    const db = createTgcloudSqliteClient(sqlite);
+    const ctx = makeOwnerCtx(nowSec);
+    const secretLeak = 'super_secret_internal_kv_777';
+    const makeSecretKvError = (type: string, op: string) =>
+      Object.assign(new Error(`${type} Bearer ${secretLeak} on ${op}`), {
+        name: 'KvError',
+        type,
+        description: `KV ${type} with Bearer ${secretLeak} on ${op}`,
+      });
+
+    const assertSanitized503EndpointError = (err: any) => {
+      expect(err).toBeInstanceOf(EndpointError);
+      expect(err.name).toBe('EndpointError');
+      expect(err.message).toBe('CLEANUP_INCOMPLETE_KV_ERROR');
+      expect(err.parameters?.status).toBe(503);
+      expect(err.parameters?.cleaned).toBe(false);
+      const serialized = JSON.stringify(err.parameters ?? {});
+      expect(serialized).not.toContain(secretLeak);
+      expect(String(err.message)).not.toContain(secretLeak);
+      expect(serialized).toContain('Bearer [REDACTED]');
+    };
+
+    // 39.0 Explicit isKvNotFoundError classification matrix (strict allowlist; fail-closed)
+    expect(isKvNotFoundError({ name: 'KvError', type: 'NOT_FOUND' })).toBe(true);
+    expect(isKvNotFoundError({ name: 'KvError', code: 'KEY_NOT_FOUND' })).toBe(true);
+    expect(isKvNotFoundError({ status: 404 })).toBe(true);
+    expect(isKvNotFoundError({ statusCode: 404 })).toBe(true);
+    expect(isKvNotFoundError(new Error('KV key not found'))).toBe(true);
+    expect(isKvNotFoundError(makeSecretKvError('INTERNAL_ERROR', 'delete'))).toBe(false);
+    expect(isKvNotFoundError(makeSecretKvError('FORBIDDEN', 'delete'))).toBe(false);
+    expect(isKvNotFoundError(makeSecretKvError('UNAVAILABLE', 'get'))).toBe(false);
+    expect(isKvNotFoundError(makeSecretKvError('RATE_LIMITED', 'delete'))).toBe(false);
+    expect(
+      isKvNotFoundError(
+        Object.assign(new Error('key not found'), { name: 'KvError', type: 'INTERNAL_ERROR' })
+      )
+    ).toBe(false);
+    expect(isKvNotFoundError(new Error('unexpected backend failure'))).toBe(false);
+    expect(isKvNotFoundError(null)).toBe(false);
+
+    // 39A. P6 cleanup fails closed on secret-bearing INTERNAL_ERROR in kv.get AND kv.delete
+    const runP6IntGet = 'stg_p248_p6_intget';
+    const p6IntGetKv = {
+      async get(key: string, opts?: { consistent?: boolean }) {
+        if (key === 'stg:p6d:active_run_id') {
+          throw makeSecretKvError('INTERNAL_ERROR', 'get');
+        }
+        return kvStore.get(key, opts);
+      },
+      async set(k: string, v: unknown) {
+        return kvStore.set(k, v);
+      },
+      async delete(k: string) {
+        return kvStore.delete(k);
+      },
+    };
+    const directP6IntGet = await runProbeP6(
+      { runId: runP6IntGet, action: 'cleanup' },
+      { db, kv: p6IntGetKv }
+    );
+    expect(directP6IntGet.probe).toBe('P6');
+    expect(directP6IntGet.cleaned).toBe(false);
+    expect(directP6IntGet.passed).toBe(false);
+    expect(JSON.stringify(directP6IntGet)).not.toContain(secretLeak);
+    expect(JSON.stringify(directP6IntGet)).toContain('Bearer [REDACTED]');
+
+    const epP6IntGet = createAdminSyntheticProbesHandler({
+      db,
+      kv: p6IntGetKv,
+      nowClock: () => ({ ms: nowSec * 1000, sec: nowSec, iso: new Date(nowSec * 1000).toISOString() }),
+    }) as (payload: Record<string, unknown>, ctx: unknown) => Promise<any>;
+    const chP6IntGet = await epP6IntGet(
+      { action: 'issueChallenge', runId: runP6IntGet, probe: 'P6', targetAction: 'cleanup' },
+      ctx
+    );
+    let p6IntGetErr: any = null;
+    try {
+      await epP6IntGet(
+        { action: 'cleanup', runId: runP6IntGet, probe: 'P6', challenge: chP6IntGet.challenge },
+        ctx
+      );
+    } catch (e) {
+      p6IntGetErr = e;
+    }
+    assertSanitized503EndpointError(p6IntGetErr);
+    expect(p6IntGetErr.parameters?.cleanedProbes?.P6?.cleaned).toBe(false);
+    expect(p6IntGetErr.parameters?.cleanedProbes?.P6?.passed).toBe(false);
+
+    // P6 cleanup kv.delete INTERNAL_ERROR -> arming key stays armed; verified NOT_FOUND succeeds
+    const runP6IntDel = 'stg_p248_p6_intdel';
+    await kvStore.set('stg:p6d:active_run_id', runP6IntDel);
+    const p6IntDelKv = {
+      async get(key: string, opts?: { consistent?: boolean }) {
+        return kvStore.get(key, opts);
+      },
+      async set(k: string, v: unknown) {
+        return kvStore.set(k, v);
+      },
+      async delete(key: string) {
+        if (key === 'stg:p6d:active_run_id') {
+          throw makeSecretKvError('INTERNAL_ERROR', 'delete');
+        }
+        return kvStore.delete(key);
+      },
+    };
+    const directP6IntDel = await runProbeP6(
+      { runId: runP6IntDel, action: 'cleanup' },
+      { db, kv: p6IntDelKv }
+    );
+    expect(directP6IntDel.cleaned).toBe(false);
+    expect(directP6IntDel.passed).toBe(false);
+    expect(JSON.stringify(directP6IntDel)).not.toContain(secretLeak);
+    expect(await kvStore.get('stg:p6d:active_run_id', { consistent: true })).toBe(runP6IntDel);
+
+    const epP6IntDel = createAdminSyntheticProbesHandler({
+      db,
+      kv: p6IntDelKv,
+      nowClock: () => ({ ms: nowSec * 1000, sec: nowSec, iso: new Date(nowSec * 1000).toISOString() }),
+    }) as (payload: Record<string, unknown>, ctx: unknown) => Promise<any>;
+    const chP6IntDel = await epP6IntDel(
+      { action: 'issueChallenge', runId: runP6IntDel, probe: 'P6', targetAction: 'cleanup' },
+      ctx
+    );
+    let p6IntDelErr: any = null;
+    try {
+      await epP6IntDel(
+        { action: 'cleanup', runId: runP6IntDel, probe: 'P6', challenge: chP6IntDel.challenge },
+        ctx
+      );
+    } catch (e) {
+      p6IntDelErr = e;
+    }
+    assertSanitized503EndpointError(p6IntDelErr);
+    expect(await kvStore.get('stg:p6d:active_run_id', { consistent: true })).toBe(runP6IntDel);
+
+    // Verified NOT_FOUND on kv.delete is treated as already absent
+    const p6NotFoundRes = await runProbeP6(
+      { runId: runP6IntDel, action: 'cleanup' },
+      {
+        db,
+        kv: {
+          async get(key: string, opts?: { consistent?: boolean }) {
+            return kvStore.get(key, opts);
+          },
+          async set(k: string, v: unknown) {
+            return kvStore.set(k, v);
+          },
+          async delete() {
+            throw Object.assign(new Error('key missing'), { name: 'KvError', type: 'NOT_FOUND' });
+          },
+        },
+      }
+    );
+    expect(p6NotFoundRes.cleaned).toBe(true);
+    expect(p6NotFoundRes.passed).toBe(true);
+    await kvStore.delete('stg:p6d:active_run_id');
+
+    // 39B. Endpoint P6D arming-key cleanup INTERNAL_ERROR on consistent read AND on delete -> HTTP 503, never ok: true
+    const runP6dIntRead = 'stg_p248_p6d_intrd';
+    let p6dIntReadAttempts = 0;
+    const epP6dIntRead = createAdminSyntheticProbesHandler({
+      db,
+      kv: {
+        async get(key: string, opts?: { consistent?: boolean }) {
+          if (key === 'stg:p6d:active_run_id') {
+            p6dIntReadAttempts += 1;
+            if (p6dIntReadAttempts >= 2) {
+              throw makeSecretKvError('INTERNAL_ERROR', 'p6d_get');
+            }
+          }
+          return kvStore.get(key, opts);
+        },
+        async set(k: string, v: unknown) {
+          return kvStore.set(k, v);
+        },
+        async delete(k: string) {
+          return kvStore.delete(k);
+        },
+      },
+      nowClock: () => ({ ms: nowSec * 1000, sec: nowSec, iso: new Date(nowSec * 1000).toISOString() }),
+    }) as (payload: Record<string, unknown>, ctx: unknown) => Promise<any>;
+    const chP6dIntRead = await epP6dIntRead(
+      { action: 'issueChallenge', runId: runP6dIntRead, probe: 'ALL', targetAction: 'cleanup' },
+      ctx
+    );
+    let p6dIntReadErr: any = null;
+    try {
+      await epP6dIntRead(
+        { action: 'cleanup', runId: runP6dIntRead, probe: 'ALL', challenge: chP6dIntRead.challenge },
+        ctx
+      );
+    } catch (e) {
+      p6dIntReadErr = e;
+    }
+    assertSanitized503EndpointError(p6dIntReadErr);
+    expect(p6dIntReadErr.parameters?.cleanedProbes?.P6D_ARMING_KEY?.cleaned).toBe(false);
+    expect(p6dIntReadErr.parameters?.cleanedProbes?.P6D_ARMING_KEY?.passed).toBe(false);
+
+    // P6D arming-key delete INTERNAL_ERROR -> arming key remains present in KV
+    const runP6dIntDel = 'stg_p248_p6d_intdl';
+    await kvStore.set('stg:p6d:active_run_id', runP6dIntDel);
+    let p6dIntDelReads = 0;
+    const epP6dIntDel = createAdminSyntheticProbesHandler({
+      db,
+      kv: {
+        async get(key: string, opts?: { consistent?: boolean }) {
+          if (key === 'stg:p6d:active_run_id') {
+            p6dIntDelReads += 1;
+            if (p6dIntDelReads === 1) {
+              return null; // Let runProbeP6 succeed so endpoint P6D block runs
+            }
+          }
+          return kvStore.get(key, opts);
+        },
+        async set(k: string, v: unknown) {
+          return kvStore.set(k, v);
+        },
+        async delete(key: string) {
+          if (key === 'stg:p6d:active_run_id') {
+            throw makeSecretKvError('INTERNAL_ERROR', 'p6d_delete');
+          }
+          return kvStore.delete(key);
+        },
+      },
+      nowClock: () => ({ ms: nowSec * 1000, sec: nowSec, iso: new Date(nowSec * 1000).toISOString() }),
+    }) as (payload: Record<string, unknown>, ctx: unknown) => Promise<any>;
+    const chP6dIntDel = await epP6dIntDel(
+      { action: 'issueChallenge', runId: runP6dIntDel, probe: 'ALL', targetAction: 'cleanup' },
+      ctx
+    );
+    let p6dIntDelErr: any = null;
+    try {
+      await epP6dIntDel(
+        { action: 'cleanup', runId: runP6dIntDel, probe: 'ALL', challenge: chP6dIntDel.challenge },
+        ctx
+      );
+    } catch (e) {
+      p6dIntDelErr = e;
+    }
+    assertSanitized503EndpointError(p6dIntDelErr);
+    expect(p6dIntDelErr.parameters?.cleanedProbes?.P6D_ARMING_KEY?.cleaned).toBe(false);
+    expect(await kvStore.get('stg:p6d:active_run_id', { consistent: true })).toBe(runP6dIntDel);
+    await kvStore.delete('stg:p6d:active_run_id');
+
+    // 39C. BACKUP cleanup INTERNAL_ERROR on chunk deletion AND manifest deletion -> fails closed, preserves KV state, retries cleanly
+    const runBkpInt = 'stg_p248_bkp_int';
+    await runProbeBackup(
+      { runId: runBkpInt, action: 'backup_seed', parentCount: 3, childrenPerParent: 2, rowsPerChunk: 2 },
+      { db, kv: kvStore }
+    );
+    let bkpExpDone = false;
+    while (!bkpExpDone) {
+      const exp = await runProbeBackup(
+        { runId: runBkpInt, action: 'export_step', maxChunksPerStep: 5 },
+        { db, kv: kvStore }
+      );
+      bkpExpDone = Boolean(exp.done);
+    }
+
+    // Fail on chunk:1 with INTERNAL_ERROR
+    const bkpChunkIntRes = await runProbeBackup(
+      { runId: runBkpInt, action: 'cleanup' },
+      {
+        db,
+        kv: {
+          async get(key: string, opts?: { consistent?: boolean }) {
+            return kvStore.get(key, opts);
+          },
+          async set(k: string, v: unknown) {
+            return kvStore.set(k, v);
+          },
+          async delete(key: string) {
+            if (key === `stg:backup:${runBkpInt}:chunk:1`) {
+              throw makeSecretKvError('INTERNAL_ERROR', 'chunk_delete');
+            }
+            return kvStore.delete(key);
+          },
+        },
+      }
+    );
+    expect(bkpChunkIntRes.cleaned).toBe(false);
+    expect(bkpChunkIntRes.passed).toBe(false);
+    expect(bkpChunkIntRes.deletedChunks).toBe(1); // Only chunk:0 confirmed deleted
+    expect(JSON.stringify(bkpChunkIntRes)).not.toContain(secretLeak);
+    expect(await kvStore.get(`stg:backup:${runBkpInt}:chunk:1`, { consistent: true })).not.toBeNull();
+    expect(await kvStore.get(`stg:backup:${runBkpInt}:manifest`, { consistent: true })).not.toBeNull();
+
+    // Fail on manifest with INTERNAL_ERROR through production endpoint (HTTP 503)
+    const epBkpInt = createAdminSyntheticProbesHandler({
+      db,
+      kv: {
+        async get(key: string, opts?: { consistent?: boolean }) {
+          return kvStore.get(key, opts);
+        },
+        async set(k: string, v: unknown) {
+          return kvStore.set(k, v);
+        },
+        async delete(key: string) {
+          if (key === `stg:backup:${runBkpInt}:manifest`) {
+            throw makeSecretKvError('INTERNAL_ERROR', 'manifest_delete');
+          }
+          return kvStore.delete(key);
+        },
+      },
+      nowClock: () => ({ ms: nowSec * 1000, sec: nowSec, iso: new Date(nowSec * 1000).toISOString() }),
+    }) as (payload: Record<string, unknown>, ctx: unknown) => Promise<any>;
+    const chBkpInt = await epBkpInt(
+      { action: 'issueChallenge', runId: runBkpInt, probe: 'BACKUP', targetAction: 'cleanup' },
+      ctx
+    );
+    let bkpManifestIntErr: any = null;
+    try {
+      await epBkpInt(
+        { action: 'cleanup', runId: runBkpInt, probe: 'BACKUP', challenge: chBkpInt.challenge },
+        ctx
+      );
+    } catch (e) {
+      bkpManifestIntErr = e;
+    }
+    assertSanitized503EndpointError(bkpManifestIntErr);
+    expect(bkpManifestIntErr.parameters?.cleanedProbes?.BACKUP?.cleaned).toBe(false);
+    expect(await kvStore.get(`stg:backup:${runBkpInt}:manifest`, { consistent: true })).not.toBeNull();
+
+    // Retry cleanup after fault clears succeeds completely
+    const bkpRetryRes = await runProbeBackup(
+      { runId: runBkpInt, action: 'cleanup' },
+      { db, kv: kvStore }
+    );
+    expect(bkpRetryRes.cleaned).toBe(true);
+    expect(bkpRetryRes.passed).toBe(true);
+    expect(await kvStore.get(`stg:backup:${runBkpInt}:manifest`, { consistent: true })).toBeNull();
+    expect(
+      sqlite.prepare('SELECT id FROM stg_backup_parents WHERE run_id = ?').all(runBkpInt).length
+    ).toBe(0);
+
+    // 39E. Endpoint-level backup_seed via createAdminSyntheticProbesHandler:
+    // Inject secret-bearing RATE_LIMITED during pre-cleanup -> sanitized HTTP 429, zero DB mutation, retryable
+    const runEpSeed = 'stg_p248_ep_seed';
+    await runProbeBackup(
+      { runId: runEpSeed, action: 'backup_seed', parentCount: 2, childrenPerParent: 2, rowsPerChunk: 2 },
+      { db, kv: kvStore }
+    );
+    let epSeedExpDone = false;
+    while (!epSeedExpDone) {
+      const exp = await runProbeBackup(
+        { runId: runEpSeed, action: 'export_step', maxChunksPerStep: 5 },
+        { db, kv: kvStore }
+      );
+      epSeedExpDone = Boolean(exp.done);
+    }
+    const parentsBefore = sqlite
+      .prepare('SELECT id, label FROM stg_backup_parents WHERE run_id = ? ORDER BY id')
+      .all(runEpSeed);
+    const childrenBefore = sqlite
+      .prepare('SELECT id FROM stg_backup_children WHERE run_id = ? ORDER BY id')
+      .all(runEpSeed);
+    expect(parentsBefore.length).toBe(2);
+    expect(childrenBefore.length).toBe(4);
+
+    const epSeedRl = createAdminSyntheticProbesHandler({
+      db,
+      kv: {
+        async get(key: string, opts?: { consistent?: boolean }) {
+          return kvStore.get(key, opts);
+        },
+        async set(k: string, v: unknown) {
+          return kvStore.set(k, v);
+        },
+        async delete(key: string) {
+          if (key === `stg:backup:${runEpSeed}:manifest`) {
+            throw makeSecretKvError('RATE_LIMITED', 'seed_precleanup_delete');
+          }
+          return kvStore.delete(key);
+        },
+      },
+      nowClock: () => ({ ms: nowSec * 1000, sec: nowSec, iso: new Date(nowSec * 1000).toISOString() }),
+    }) as (payload: Record<string, unknown>, ctx: unknown) => Promise<any>;
+
+    const chEpSeed = await epSeedRl(
+      { action: 'issueChallenge', runId: runEpSeed, probe: 'BACKUP', targetAction: 'backup_seed' },
+      ctx
+    );
+    let epSeedErr: any = null;
+    try {
+      await epSeedRl(
+        {
+          action: 'backup_seed',
+          runId: runEpSeed,
+          probe: 'BACKUP',
+          challenge: chEpSeed.challenge,
+          params: { parentCount: 4, childrenPerParent: 2 },
+        },
+        ctx
+      );
+    } catch (e) {
+      epSeedErr = e;
+    }
+    expect(epSeedErr).toBeInstanceOf(EndpointError);
+    expect(epSeedErr.message).toBe('CLEANUP_INCOMPLETE_RATE_LIMITED');
+    expect(epSeedErr.parameters?.status).toBe(429);
+    expect(epSeedErr.parameters?.seeded).toBe(false);
+    expect(epSeedErr.parameters?.cleaned).toBe(false);
+    expect(JSON.stringify(epSeedErr.parameters ?? {})).not.toContain(secretLeak);
+    expect(String(epSeedErr.message)).not.toContain(secretLeak);
+    expect(JSON.stringify(epSeedErr.parameters ?? {})).toContain('Bearer [REDACTED]');
+
+    // Verify ZERO SQLite deletion and ZERO seed insertion occurred; existing rows & KV manifest preserved
+    const parentsAfterFail = sqlite
+      .prepare('SELECT id, label FROM stg_backup_parents WHERE run_id = ? ORDER BY id')
+      .all(runEpSeed);
+    const childrenAfterFail = sqlite
+      .prepare('SELECT id FROM stg_backup_children WHERE run_id = ? ORDER BY id')
+      .all(runEpSeed);
+    expect(parentsAfterFail).toEqual(parentsBefore);
+    expect(childrenAfterFail).toEqual(childrenBefore);
+    expect(await kvStore.get(`stg:backup:${runEpSeed}:manifest`, { consistent: true })).not.toBeNull();
+
+    // Retry endpoint backup_seed after rate limit clears succeeds idempotently
+    const epSeedClean = createAdminSyntheticProbesHandler({
+      db,
+      kv: kvStore,
+      nowClock: () => ({ ms: nowSec * 1000, sec: nowSec, iso: new Date(nowSec * 1000).toISOString() }),
+    }) as (payload: Record<string, unknown>, ctx: unknown) => Promise<any>;
+    const chEpSeedRetry = await epSeedClean(
+      { action: 'issueChallenge', runId: runEpSeed, probe: 'BACKUP', targetAction: 'backup_seed' },
+      ctx
+    );
+    const epSeedRetryRes = await epSeedClean(
+      {
+        action: 'backup_seed',
+        runId: runEpSeed,
+        probe: 'BACKUP',
+        challenge: chEpSeedRetry.challenge,
+        params: { parentCount: 4, childrenPerParent: 2 },
+      },
+      ctx
+    );
+    expect(epSeedRetryRes.ok).toBe(true);
+    expect(epSeedRetryRes.result?.passed).toBe(true);
+    expect(
+      sqlite.prepare('SELECT id FROM stg_backup_parents WHERE run_id = ?').all(runEpSeed).length
+    ).toBe(4);
   });
 });

@@ -496,6 +496,68 @@ export function isKvRateLimitedError(err) {
   );
 }
 
+/**
+ * Positively classifies ONLY explicit KV missing-key errors (fail-closed on everything else).
+ *
+ * Recognized missing-key representations:
+ * 1. Explicit `err.type` or `err.code` equal to `NOT_FOUND`, `KEY_NOT_FOUND`, or `404` (case-insensitive).
+ * 2. Explicit HTTP status `404` (`err.status === 404` or `err.statusCode === 404`) when no conflicting
+ *    `err.type` or `err.code` is present.
+ * 3. Only when no `err.type`, `err.code`, or HTTP `status`/`statusCode` is present: unambiguous
+ *    missing-key wording (`"key not found"` or `"NOT_FOUND"`) in `err.description` or `err.message`.
+ *
+ * Never classifies `RATE_LIMITED`, `INTERNAL_ERROR`, `FORBIDDEN`, `UNAVAILABLE`, generic errors,
+ * or unknown errors as missing-key errors. `kv.get()` returning `null` remains a normal absent-key result.
+ */
+export function isKvNotFoundError(err) {
+  if (!err || isKvRateLimitedError(err)) return false;
+
+  const rawType =
+    typeof err === 'object' && err !== null && 'type' in err && err.type !== undefined && err.type !== null
+      ? String(err.type).trim()
+      : '';
+  const rawCode =
+    typeof err === 'object' && err !== null && 'code' in err && err.code !== undefined && err.code !== null
+      ? String(err.code).trim()
+      : '';
+  const rawStatus =
+    typeof err === 'object' && err !== null && 'status' in err && err.status !== undefined && err.status !== null
+      ? err.status
+      : typeof err === 'object' &&
+          err !== null &&
+          'statusCode' in err &&
+          err.statusCode !== undefined &&
+          err.statusCode !== null
+        ? err.statusCode
+        : null;
+
+  const isExplicitNotFoundToken = (val) => /^(?:NOT_FOUND|KEY_NOT_FOUND|404)$/i.test(val);
+
+  if (rawType) {
+    return isExplicitNotFoundToken(rawType);
+  }
+  if (rawCode) {
+    return isExplicitNotFoundToken(rawCode);
+  }
+  if (rawStatus !== null) {
+    return Number(rawStatus) === 404;
+  }
+
+  const desc =
+    typeof err === 'object' &&
+    err !== null &&
+    'description' in err &&
+    err.description !== undefined &&
+    err.description !== null
+      ? String(err.description)
+      : '';
+  const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  return (
+    /\b(?:key\s+not\s+found|NOT_FOUND)\b/i.test(desc) ||
+    /\b(?:key\s+not\s+found|NOT_FOUND)\b/i.test(msg)
+  );
+}
+
 export function isSqliteBusyError(err) {
   if (!err) return false;
   const code = typeof err === 'object' && err !== null && 'code' in err ? String(err.code) : '';

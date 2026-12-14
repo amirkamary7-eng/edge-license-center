@@ -28,6 +28,7 @@ import {
   roundDurationMs,
   serializeSafeError,
   isKvRateLimitedError,
+  isKvNotFoundError,
   isSqliteBusyError,
   bytesToHex,
 } from './stagingGuard.js';
@@ -87,7 +88,8 @@ export async function runProbeP6(payload = {}, deps = {}) {
         await deleteSyntheticKvKey(kv, P6D_ACTIVE_RUN_KV_KEY);
       }
     } catch (err) {
-      if (isKvRateLimitedError(err)) {
+      if (!isKvNotFoundError(err)) {
+        const rateLimited = isKvRateLimitedError(err);
         return {
           probe: 'P6',
           suiteVersion: PROBE_SUITE_VERSION,
@@ -95,10 +97,11 @@ export async function runProbeP6(payload = {}, deps = {}) {
           runId,
           cleaned: false,
           passed: false,
+          errorKind: rateLimited ? 'RATE_LIMITED' : 'KV_ERROR',
           error: serializeSafeError(err),
         };
       }
-      // Ignore missing KV key without exposing raw error content
+      // Verified missing KV key: treat as already absent
     }
     return {
       probe: 'P6',

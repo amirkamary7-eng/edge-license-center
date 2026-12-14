@@ -46,6 +46,7 @@ import {
   nowClock,
   serializeSafeError,
   isKvRateLimitedError,
+  isKvNotFoundError,
   canonicalJsonStringify,
   bytesToBase64Url,
   base64UrlToBytes,
@@ -429,41 +430,62 @@ async function verifyArchiveInternal(kv, runId) {
   };
 }
 
-async function deleteSyntheticKvKeyOrFailOnRateLimit(kv, key) {
+const KV_CLEANUP_ERROR_TAG = Symbol('KV_CLEANUP_ERROR');
+
+function wrapKvCleanupError(err) {
+  return { [KV_CLEANUP_ERROR_TAG]: true, cause: err };
+}
+
+function isWrappedKvCleanupError(err) {
+  return Boolean(err && typeof err === 'object' && err[KV_CLEANUP_ERROR_TAG] === true);
+}
+
+async function deleteSyntheticKvKeyOrFailClosed(kv, key) {
   try {
     await deleteSyntheticKvKey(kv, key);
     return true;
   } catch (err) {
-    if (isKvRateLimitedError(err)) {
-      throw err;
+    if (isKvNotFoundError(err)) {
+      return false;
     }
-    return false;
+    throw wrapKvCleanupError(err);
   }
 }
 
 async function cleanupBackupRun(db, kv, runId, progress = { deletedChunks: 0 }) {
   let knownMaxChunks = 32;
 
-  // 1. Check meta KV key (consistent read-after-write; fail closed on RATE_LIMITED)
+  // 1. Check meta KV key (consistent read-after-write; fail closed on any non-NOT_FOUND KV error)
+  let metaRaw = null;
   try {
-    const metaRaw = await kv.get(kvMetaKey(runId), { consistent: true });
-    if (metaRaw) {
+    metaRaw = await kv.get(kvMetaKey(runId), { consistent: true });
+  } catch (err) {
+    if (!isKvNotFoundError(err)) {
+      throw wrapKvCleanupError(err);
+    }
+  }
+  if (metaRaw) {
+    try {
       const parsed = JSON.parse(metaRaw);
       if (typeof parsed.totalChunks === 'number' && parsed.totalChunks > 0) {
         knownMaxChunks = Math.max(knownMaxChunks, parsed.totalChunks + 4);
       }
+    } catch {
+      // ignore corrupt meta JSON
     }
-  } catch (err) {
-    if (isKvRateLimitedError(err)) {
-      throw err;
-    }
-    // ignore corrupt meta
   }
 
-  // 2. Check manifest KV key (consistent read-after-write; fail closed on RATE_LIMITED)
+  // 2. Check manifest KV key (consistent read-after-write; fail closed on any non-NOT_FOUND KV error)
+  let manifestRaw = null;
   try {
-    const manifestRaw = await kv.get(kvManifestKey(runId), { consistent: true });
-    if (manifestRaw) {
+    manifestRaw = await kv.get(kvManifestKey(runId), { consistent: true });
+  } catch (err) {
+    if (!isKvNotFoundError(err)) {
+      throw wrapKvCleanupError(err);
+    }
+  }
+  if (manifestRaw) {
+    try {
       const parsed = JSON.parse(manifestRaw);
       const manifestChunks = parsed?.body?.chunks;
       if (Array.isArray(manifestChunks)) {
@@ -474,12 +496,9 @@ async function cleanupBackupRun(db, kv, runId, progress = { deletedChunks: 0 }) 
           }
         }
       }
+    } catch {
+      // ignore corrupt manifest JSON
     }
-  } catch (err) {
-    if (isKvRateLimitedError(err)) {
-      throw err;
-    }
-    // ignore corrupt manifest
   }
 
   // 3. Check export checkpoint in DB
@@ -494,7 +513,7 @@ async function cleanupBackupRun(db, kv, runId, progress = { deletedChunks: 0 }) 
       }
     }
   } catch {
-    // ignore
+    // ignore corrupt checkpoint JSON
   }
 
   knownMaxChunks = Math.min(knownMaxChunks, MAX_CLEANUP_CHUNK_SCAN);
@@ -505,13 +524,13 @@ async function cleanupBackupRun(db, kv, runId, progress = { deletedChunks: 0 }) 
     try {
       existing = await kv.get(key, { consistent: true });
     } catch (err) {
-      if (isKvRateLimitedError(err)) {
-        throw err;
+      if (!isKvNotFoundError(err)) {
+        throw wrapKvCleanupError(err);
       }
       existing = null;
     }
     if (existing !== null && existing !== undefined) {
-      const deleted = await deleteSyntheticKvKeyOrFailOnRateLimit(kv, key);
+      const deleted = await deleteSyntheticKvKeyOrFailClosed(kv, key);
       if (deleted) {
         progress.deletedChunks += 1;
       }
@@ -526,14 +545,14 @@ async function cleanupBackupRun(db, kv, runId, progress = { deletedChunks: 0 }) 
     try {
       existing = await kv.get(key, { consistent: true });
     } catch (err) {
-      if (isKvRateLimitedError(err)) {
-        throw err;
+      if (!isKvNotFoundError(err)) {
+        throw wrapKvCleanupError(err);
       }
       existing = null;
     }
     if (existing !== null && existing !== undefined) {
       consecutiveMisses = 0;
-      const deleted = await deleteSyntheticKvKeyOrFailOnRateLimit(kv, key);
+      const deleted = await deleteSyntheticKvKeyOrFailClosed(kv, key);
       if (deleted) {
         progress.deletedChunks += 1;
       }
@@ -543,9 +562,9 @@ async function cleanupBackupRun(db, kv, runId, progress = { deletedChunks: 0 }) 
     }
   }
 
-  await deleteSyntheticKvKeyOrFailOnRateLimit(kv, kvMetaKey(runId));
-  await deleteSyntheticKvKeyOrFailOnRateLimit(kv, kvManifestKey(runId));
-  await deleteSyntheticKvKeyOrFailOnRateLimit(kv, kvKeysBundleKey(runId));
+  await deleteSyntheticKvKeyOrFailClosed(kv, kvMetaKey(runId));
+  await deleteSyntheticKvKeyOrFailClosed(kv, kvManifestKey(runId));
+  await deleteSyntheticKvKeyOrFailClosed(kv, kvKeysBundleKey(runId));
 
   await db.delete(stgBackupAuto).where(eq(stgBackupAuto.runId, runId));
   await db.delete(stgBackupChildren).where(eq(stgBackupChildren.runId, runId));
@@ -583,7 +602,9 @@ export async function runProbeBackup(payload = {}, deps = {}) {
         deletedChunks,
       };
     } catch (err) {
-      if (isKvRateLimitedError(err)) {
+      if (isWrappedKvCleanupError(err) || isKvRateLimitedError(err)) {
+        const cause = isWrappedKvCleanupError(err) ? err.cause : err;
+        const rateLimited = isKvRateLimitedError(cause);
         return {
           probe: 'BACKUP',
           suiteVersion: PROBE_SUITE_VERSION,
@@ -591,8 +612,9 @@ export async function runProbeBackup(payload = {}, deps = {}) {
           runId,
           cleaned: false,
           passed: false,
+          errorKind: rateLimited ? 'RATE_LIMITED' : 'KV_ERROR',
           deletedChunks: cleanupProgress.deletedChunks,
-          error: serializeSafeError(err),
+          error: serializeSafeError(cause),
         };
       }
       throw err;
@@ -605,7 +627,9 @@ export async function runProbeBackup(payload = {}, deps = {}) {
     try {
       await cleanupBackupRun(db, kv, runId, preCleanupProgress);
     } catch (err) {
-      if (isKvRateLimitedError(err)) {
+      if (isWrappedKvCleanupError(err) || isKvRateLimitedError(err)) {
+        const cause = isWrappedKvCleanupError(err) ? err.cause : err;
+        const rateLimited = isKvRateLimitedError(cause);
         return {
           probe: 'BACKUP',
           suiteVersion: PROBE_SUITE_VERSION,
@@ -614,8 +638,9 @@ export async function runProbeBackup(payload = {}, deps = {}) {
           seeded: false,
           cleaned: false,
           passed: false,
+          errorKind: rateLimited ? 'RATE_LIMITED' : 'KV_ERROR',
           deletedChunks: preCleanupProgress.deletedChunks,
-          error: serializeSafeError(err),
+          error: serializeSafeError(cause),
         };
       }
       throw err;
