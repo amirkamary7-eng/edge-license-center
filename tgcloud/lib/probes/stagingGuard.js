@@ -442,16 +442,162 @@ export function roundDurationMs(deltaMs) {
   return Math.round(deltaMs * 1000) / 1000;
 }
 
+function readOwnPropertySafe(obj, key) {
+  if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) {
+    return { present: false, valid: false, value: undefined };
+  }
+  try {
+    if (!Object.prototype.hasOwnProperty.call(obj, key)) {
+      return { present: false, valid: false, value: undefined };
+    }
+    const value = obj[key];
+    if (value === undefined || value === null) {
+      return { present: false, valid: false, value: undefined };
+    }
+    return { present: true, valid: true, value };
+  } catch {
+    return { present: true, valid: false, value: undefined };
+  }
+}
+
+function safeCoercePrimitiveMessage(val) {
+  if (typeof val === 'string') return val;
+  if (typeof val === 'number' || typeof val === 'boolean' || typeof val === 'bigint') {
+    return String(val);
+  }
+  try {
+    return String(val);
+  } catch {
+    return '[UnserializableError]';
+  }
+}
+
+function parseStrictOwnString(prop) {
+  if (!prop.present) return { present: false, valid: true, value: '' };
+  if (!prop.valid || typeof prop.value !== 'string') {
+    return { present: true, valid: false, value: '' };
+  }
+  const trimmed = prop.value.trim();
+  if (!trimmed) return { present: false, valid: true, value: '' };
+  return { present: true, valid: true, value: trimmed };
+}
+
+function parseStrictHttpStatus(prop) {
+  if (!prop.present) return { present: false, valid: true, value: null };
+  if (!prop.valid) return { present: true, valid: false, value: null };
+  const val = prop.value;
+  if (typeof val === 'number') {
+    if (Number.isFinite(val) && Number.isInteger(val) && val >= 100 && val <= 599) {
+      return { present: true, valid: true, value: val };
+    }
+    return { present: true, valid: false, value: null };
+  }
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return { present: false, valid: true, value: null };
+    if (/^\d{3}$/.test(trimmed)) {
+      const parsed = Number.parseInt(trimmed, 10);
+      if (parsed >= 100 && parsed <= 599) {
+        return { present: true, valid: true, value: parsed };
+      }
+    }
+    return { present: true, valid: false, value: null };
+  }
+  return { present: true, valid: false, value: null };
+}
+
+function inspectOwnKvErrorFields(err) {
+  if (err === null || err === undefined) {
+    return { valid: false };
+  }
+  if (typeof err === 'string') {
+    const trimmed = err.trim();
+    return {
+      valid: true,
+      hasStructured: false,
+      type: null,
+      code: null,
+      status: null,
+      statusCode: null,
+      description: '',
+      message: trimmed,
+      isErrorInstance: false,
+      isRawString: true,
+    };
+  }
+  if (typeof err !== 'object') {
+    return { valid: false };
+  }
+
+  let isErrorInstance = false;
+  try {
+    isErrorInstance = err instanceof Error;
+  } catch {
+    return { valid: false };
+  }
+
+  const typeProp = parseStrictOwnString(readOwnPropertySafe(err, 'type'));
+  const codeProp = parseStrictOwnString(readOwnPropertySafe(err, 'code'));
+  const statusProp = parseStrictHttpStatus(readOwnPropertySafe(err, 'status'));
+  const statusCodeProp = parseStrictHttpStatus(readOwnPropertySafe(err, 'statusCode'));
+  const descProp = parseStrictOwnString(readOwnPropertySafe(err, 'description'));
+  const msgProp = parseStrictOwnString(readOwnPropertySafe(err, 'message'));
+
+  // Any malformed, non-primitive, coercion-based, or throwing own property fails closed
+  if (
+    !typeProp.valid ||
+    !codeProp.valid ||
+    !statusProp.valid ||
+    !statusCodeProp.valid ||
+    !descProp.valid ||
+    !msgProp.valid
+  ) {
+    return { valid: false };
+  }
+
+  const hasStructured =
+    typeProp.present || codeProp.present || statusProp.present || statusCodeProp.present;
+
+  return {
+    valid: true,
+    hasStructured,
+    type: typeProp.present ? typeProp.value : null,
+    code: codeProp.present ? codeProp.value : null,
+    status: statusProp.present ? statusProp.value : null,
+    statusCode: statusCodeProp.present ? statusCodeProp.value : null,
+    description: descProp.present ? descProp.value : '',
+    message: msgProp.present ? msgProp.value : '',
+    isErrorInstance,
+    isRawString: false,
+  };
+}
+
 export function serializeSafeError(err) {
   if (!err) {
     return { name: 'UnknownError', code: null, message: 'Unknown error' };
   }
+  let isErrInstance = false;
+  try {
+    isErrInstance = err instanceof Error;
+  } catch {
+    isErrInstance = false;
+  }
+
+  const msgProp = readOwnPropertySafe(err, 'message');
+  const descProp = readOwnPropertySafe(err, 'description');
+  const codeProp = readOwnPropertySafe(err, 'code');
+  const typeProp = readOwnPropertySafe(err, 'type');
+  const nameProp = readOwnPropertySafe(err, 'name');
+
   const rawMessage =
-    err instanceof Error
-      ? err.message
-      : typeof err === 'object' && err !== null && 'description' in err && typeof err.description === 'string'
-        ? err.description
-        : String(err);
+    isErrInstance && msgProp.valid && typeof msgProp.value === 'string'
+      ? msgProp.value
+      : descProp.valid && typeof descProp.value === 'string'
+        ? descProp.value
+        : msgProp.valid && typeof msgProp.value === 'string'
+          ? msgProp.value
+          : safeCoercePrimitiveMessage(err);
+
   const sanitized = rawMessage
     .replace(
       /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
@@ -468,94 +614,128 @@ export function serializeSafeError(err) {
     .slice(0, 400);
 
   const code =
-    typeof err === 'object' && err !== null && 'code' in err && err.code !== undefined && err.code !== null
-      ? String(err.code)
-      : typeof err === 'object' && err !== null && 'type' in err && err.type !== undefined && err.type !== null
-        ? String(err.type)
-        : null;
+    codeProp.valid && typeof codeProp.value === 'string'
+      ? codeProp.value
+      : codeProp.valid && typeof codeProp.value === 'number' && Number.isFinite(codeProp.value)
+        ? String(codeProp.value)
+        : typeProp.valid && typeof typeProp.value === 'string'
+          ? typeProp.value
+          : null;
+
+  const safeName =
+    nameProp.valid && typeof nameProp.value === 'string'
+      ? nameProp.value
+      : isErrInstance
+        ? 'Error'
+        : 'Error';
 
   return {
-    name: err instanceof Error ? err.name : 'Error',
+    name: safeName,
     code,
     message: sanitized,
   };
 }
 
+const KV_RATE_LIMIT_TOKEN_RE = /^(?:RATE_LIMITED|TOO_MANY_REQUESTS|429)$/i;
+const KV_RATE_LIMIT_TEXT_RE =
+  /(?:\b(?:RATE_LIMITED|TOO_MANY_REQUESTS)\b|\b(?:HTTP|STATUS|ERROR)\s*:?\s*429\b|^429$)/i;
+const KV_RATE_LIMIT_CONFLICT_TEXT_RE =
+  /\b(?:INTERNAL_ERROR|FORBIDDEN|UNAVAILABLE|NOT_FOUND|KEY_NOT_FOUND|BAD_REQUEST|UNAUTHORIZED|500|502|503|504|403|404)\b/i;
+
+const KV_NOT_FOUND_TOKEN_RE = /^(?:NOT_FOUND|KEY_NOT_FOUND|404)$/i;
+const KV_NOT_FOUND_TEXT_RE = /\b(?:key\s+not\s+found|KEY_NOT_FOUND|NOT_FOUND)\b/i;
+const KV_NOT_FOUND_CONFLICT_TEXT_RE =
+  /\b(?:RATE_LIMITED|TOO_MANY_REQUESTS|INTERNAL_ERROR|FORBIDDEN|UNAVAILABLE|UNAUTHORIZED|BAD_REQUEST|TIMEOUT|TIMED_OUT|429|500|502|503|504|403|401)\b/i;
+
+/**
+ * Positively classifies ONLY explicit KV rate-limit errors (fail-closed on everything else).
+ *
+ * Accepted representations & precedence (own properties only; primitive types only):
+ * 1. Structured fields (`type`, `code`, `status`, `statusCode`):
+ *    - `type` / `code` must be own primitive strings matching `RATE_LIMITED`, `TOO_MANY_REQUESTS`, or `429`.
+ *    - `status` / `statusCode` must be own finite integer `429` or numeric string `"429"`.
+ *    - **Conflict policy:** When ANY structured field is present, EVERY present structured field MUST
+ *      unanimously agree on rate-limiting (e.g. `{ type: 'RATE_LIMITED', status: 500 }` or
+ *      `{ type: 'RATE_LIMITED', code: 'INTERNAL_ERROR' }` fails closed -> `false`).
+ * 2. Conservative text fallback (ONLY when ZERO structured fields are present):
+ *    - Inspects own primitive string `description` and own primitive string `message` (or raw string `err`).
+ *    - Rejects immediately if any conflicting error/status indicator (`INTERNAL_ERROR`, `FORBIDDEN`,
+ *      `UNAVAILABLE`, `NOT_FOUND`, `500`, `502`, `503`, `504`, `403`, `404`, etc.) appears.
+ *    - Matches explicit `RATE_LIMITED`, `TOO_MANY_REQUESTS`, or explicit `HTTP/STATUS/ERROR 429`.
+ * 3. Adversarial safety:
+ *    - Rejects inherited prototype properties, arrays, objects, functions, symbols, and coercion values.
+ *    - Safely handles `Object.create(null)`, null-prototype property values, throwing getters, and proxies
+ *      without ever throwing an uncaught TypeError.
+ */
 export function isKvRateLimitedError(err) {
-  if (!err) return false;
-  const type = typeof err === 'object' && err !== null && 'type' in err ? String(err.type) : '';
-  const code = typeof err === 'object' && err !== null && 'code' in err ? String(err.code) : '';
-  const desc =
-    typeof err === 'object' && err !== null && 'description' in err ? String(err.description) : '';
-  const msg = err instanceof Error ? err.message : String(err);
-  return (
-    /RATE_LIMITED|429|TOO_MANY_REQUESTS/i.test(type) ||
-    /RATE_LIMITED|429|TOO_MANY_REQUESTS/i.test(code) ||
-    /RATE_LIMITED|429|TOO_MANY_REQUESTS/i.test(desc) ||
-    /RATE_LIMITED|429|TOO_MANY_REQUESTS/i.test(msg)
-  );
+  const info = inspectOwnKvErrorFields(err);
+  if (!info.valid) return false;
+
+  if (info.hasStructured) {
+    if (info.type !== null && !KV_RATE_LIMIT_TOKEN_RE.test(info.type)) return false;
+    if (info.code !== null && !KV_RATE_LIMIT_TOKEN_RE.test(info.code)) return false;
+    if (info.status !== null && info.status !== 429) return false;
+    if (info.statusCode !== null && info.statusCode !== 429) return false;
+    return true;
+  }
+
+  const desc = info.description;
+  const msg = info.message;
+  if (!desc && !msg) return false;
+  if (
+    (desc && KV_RATE_LIMIT_CONFLICT_TEXT_RE.test(desc)) ||
+    (msg && KV_RATE_LIMIT_CONFLICT_TEXT_RE.test(msg))
+  ) {
+    return false;
+  }
+  return (desc && KV_RATE_LIMIT_TEXT_RE.test(desc)) || (msg && KV_RATE_LIMIT_TEXT_RE.test(msg));
 }
 
 /**
  * Positively classifies ONLY explicit KV missing-key errors (fail-closed on everything else).
  *
- * Recognized missing-key representations:
- * 1. Explicit `err.type` or `err.code` equal to `NOT_FOUND`, `KEY_NOT_FOUND`, or `404` (case-insensitive).
- * 2. Explicit HTTP status `404` (`err.status === 404` or `err.statusCode === 404`) when no conflicting
- *    `err.type` or `err.code` is present.
- * 3. Only when no `err.type`, `err.code`, or HTTP `status`/`statusCode` is present: unambiguous
- *    missing-key wording (`"key not found"` or `"NOT_FOUND"`) in `err.description` or `err.message`.
- *
- * Never classifies `RATE_LIMITED`, `INTERNAL_ERROR`, `FORBIDDEN`, `UNAVAILABLE`, generic errors,
- * or unknown errors as missing-key errors. `kv.get()` returning `null` remains a normal absent-key result.
+ * Accepted representations & precedence (own properties only; primitive types only):
+ * 1. Structured fields (`type`, `code`, `status`, `statusCode`):
+ *    - `type` / `code` must be own primitive strings matching `NOT_FOUND`, `KEY_NOT_FOUND`, or `404`.
+ *    - `status` / `statusCode` must be own finite integer `404` or numeric string `"404"`.
+ *    - **Conflict policy:** When ANY structured field is present, EVERY present structured field MUST
+ *      unanimously agree on `NOT_FOUND` / `404` (e.g. `{ type: 'NOT_FOUND', code: 'INTERNAL_ERROR' }`,
+ *      `{ type: 'NOT_FOUND', status: 500 }`, `{ code: 'NOT_FOUND', status: 503 }`,
+ *      `{ status: 404, statusCode: 500 }`, or `{ type: 'NOT_FOUND', status: 429 }` ALL fail closed -> `false`).
+ * 2. Conservative text fallback (ONLY when ZERO structured fields are present):
+ *    - Inspects own primitive string `description`, and own primitive string `message` ONLY when
+ *      `err instanceof Error` or `typeof err === 'string'`.
+ *    - Rejects immediately if any conflicting error/status indicator (`RATE_LIMITED`, `INTERNAL_ERROR`,
+ *      `FORBIDDEN`, `UNAVAILABLE`, `500`, `502`, `503`, `504`, `429`, `403`, `401`, etc.) appears.
+ *    - Matches unambiguous missing-key wording (`"key not found"`, `"KEY_NOT_FOUND"`, or `"NOT_FOUND"`).
+ * 3. Adversarial safety:
+ *    - Rejects inherited prototype properties, arrays, objects, functions, symbols, and coercion values.
+ *    - Safely handles `Object.create(null)`, null-prototype property values, throwing getters, and proxies
+ *      without ever throwing an uncaught TypeError.
+ *    - `kv.get()` returning `null` remains a normal absent-key result.
  */
 export function isKvNotFoundError(err) {
-  if (!err || isKvRateLimitedError(err)) return false;
+  const info = inspectOwnKvErrorFields(err);
+  if (!info.valid) return false;
 
-  const rawType =
-    typeof err === 'object' && err !== null && 'type' in err && err.type !== undefined && err.type !== null
-      ? String(err.type).trim()
-      : '';
-  const rawCode =
-    typeof err === 'object' && err !== null && 'code' in err && err.code !== undefined && err.code !== null
-      ? String(err.code).trim()
-      : '';
-  const rawStatus =
-    typeof err === 'object' && err !== null && 'status' in err && err.status !== undefined && err.status !== null
-      ? err.status
-      : typeof err === 'object' &&
-          err !== null &&
-          'statusCode' in err &&
-          err.statusCode !== undefined &&
-          err.statusCode !== null
-        ? err.statusCode
-        : null;
-
-  const isExplicitNotFoundToken = (val) => /^(?:NOT_FOUND|KEY_NOT_FOUND|404)$/i.test(val);
-
-  if (rawType) {
-    return isExplicitNotFoundToken(rawType);
-  }
-  if (rawCode) {
-    return isExplicitNotFoundToken(rawCode);
-  }
-  if (rawStatus !== null) {
-    return Number(rawStatus) === 404;
+  if (info.hasStructured) {
+    if (info.type !== null && !KV_NOT_FOUND_TOKEN_RE.test(info.type)) return false;
+    if (info.code !== null && !KV_NOT_FOUND_TOKEN_RE.test(info.code)) return false;
+    if (info.status !== null && info.status !== 404) return false;
+    if (info.statusCode !== null && info.statusCode !== 404) return false;
+    return true;
   }
 
-  const desc =
-    typeof err === 'object' &&
-    err !== null &&
-    'description' in err &&
-    err.description !== undefined &&
-    err.description !== null
-      ? String(err.description)
-      : '';
-  const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
-  return (
-    /\b(?:key\s+not\s+found|NOT_FOUND)\b/i.test(desc) ||
-    /\b(?:key\s+not\s+found|NOT_FOUND)\b/i.test(msg)
-  );
+  const desc = info.description;
+  const msg = info.isErrorInstance || info.isRawString ? info.message : '';
+  if (!desc && !msg) return false;
+  if (
+    (desc && KV_NOT_FOUND_CONFLICT_TEXT_RE.test(desc)) ||
+    (msg && KV_NOT_FOUND_CONFLICT_TEXT_RE.test(msg))
+  ) {
+    return false;
+  }
+  return (desc && KV_NOT_FOUND_TEXT_RE.test(desc)) || (msg && KV_NOT_FOUND_TEXT_RE.test(msg));
 }
 
 export function isSqliteBusyError(err) {

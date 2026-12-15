@@ -596,6 +596,7 @@ export async function runProbeP6(payload = {}, deps = {}) {
     await kv.set(kvKey, blobText);
     let fetchedBlob = null;
     let fetchErr = null;
+    let cleanupErr = null;
     try {
       fetchedBlob = await kv.get(kvKey, { consistent: true });
     } catch (err) {
@@ -603,14 +604,25 @@ export async function runProbeP6(payload = {}, deps = {}) {
     } finally {
       try {
         await deleteSyntheticKvKey(kv, kvKey);
+        checks.blobCleanup = { cleaned: true };
       } catch (delErr) {
-        if (isKvRateLimitedError(delErr) && !fetchErr) {
-          throw delErr;
+        if (isKvNotFoundError(delErr)) {
+          checks.blobCleanup = { cleaned: true };
+        } else {
+          cleanupErr = delErr;
+          checks.blobCleanup = {
+            cleaned: false,
+            errorKind: isKvRateLimitedError(delErr) ? 'RATE_LIMITED' : 'KV_ERROR',
+            error: serializeSafeError(delErr),
+          };
         }
       }
     }
     if (fetchErr) {
       throw fetchErr;
+    }
+    if (cleanupErr) {
+      throw cleanupErr;
     }
     checks.kv24KbRoundTrip = {
       passed: typeof fetchedBlob === 'string' && fetchedBlob.length === blobText.length,
@@ -637,13 +649,15 @@ export async function runProbeP6(payload = {}, deps = {}) {
     checks.error = serializeSafeError(err);
   }
 
+  const blobCleaned = checks.blobCleanup ? checks.blobCleanup.cleaned === true : false;
   return {
     probe: 'P6F',
     suiteVersion: PROBE_SUITE_VERSION,
     action,
     runId,
+    cleaned: blobCleaned,
     checks,
     durationMs: Math.max(0, Date.now() - startedAtMs),
-    passed: Boolean(checks.kv24KbRoundTrip?.passed && checks.sha256CpuBurst?.passed),
+    passed: Boolean(checks.kv24KbRoundTrip?.passed && checks.sha256CpuBurst?.passed && blobCleaned),
   };
 }

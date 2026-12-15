@@ -27,9 +27,11 @@ import {
   analyzeConcurrencyIntervals,
   assertSafeHttpsExternalUrl,
   isKvNotFoundError,
+  isKvRateLimitedError,
   isSqliteUniqueConstraintError,
   nowMonotonicSample,
   roundDurationMs,
+  serializeSafeError,
 } from '../lib/probes/stagingGuard.js';
 import { runProbeP2 } from '../lib/probes/probeP2CasConcurrency.js';
 import { runProbeP6 } from '../lib/probes/probeP6RuntimeCryptoCron.js';
@@ -3732,5 +3734,558 @@ describe('Phase 1.8.5.1.23.5 — Owner-Authenticated Synthetic Probe Infrastruct
     expect(
       sqlite.prepare('SELECT id FROM stg_backup_parents WHERE run_id = ?').all(runEpSeed).length
     ).toBe(4);
+  });
+
+  // ==========================================================================
+  // Phase 1.8.5.1.24.10 — F-01 P6D Cleanup Ordering, F-02 Adversarial KV
+  // Classifiers, F-03 Checkpoint & P6F Cleanup, Endpoint backup_seed HTTP 503
+  // ==========================================================================
+
+  it('40. Phase 1.8.5.1.24.10: enforces P6D-before-SQLite-wipe ordering, adversarial KV classifier safety, checkpoint DB error propagation, P6F blob cleanup, and endpoint backup_seed HTTP 503', async () => {
+    const db = createTgcloudSqliteClient(sqlite);
+    const ctx = makeOwnerCtx(nowSec);
+    const iso = new Date(nowSec * 1000).toISOString();
+    const secretLeak = 'super_secret_p2410_tok_999';
+    const makeSecretKvError = (type: string, op: string) =>
+      Object.assign(new Error(`${type} Bearer ${secretLeak} on ${op}`), {
+        name: 'KvError',
+        type,
+        description: `KV ${type} Bearer ${secretLeak} on ${op}`,
+      });
+
+    // ------------------------------------------------------------------------
+    // 40A. F-01: P6D ordering in ALL cleanup — NO SQLite wipe before P6D KV
+    // read/delete succeeds; canary rows survive all 4 failure cases and are
+    // wiped ONLY after P6D succeeds.
+    // ------------------------------------------------------------------------
+    const p6dCases: Array<{
+      label: string;
+      runId: string;
+      phase: 'read' | 'delete';
+      errType: 'RATE_LIMITED' | 'INTERNAL_ERROR';
+      expectedCode: string;
+      expectedStatus: number;
+    }> = [
+      {
+        label: 'read_RL',
+        runId: 'stg_p2410_p6d_rdrl',
+        phase: 'read',
+        errType: 'RATE_LIMITED',
+        expectedCode: 'CLEANUP_INCOMPLETE_RATE_LIMITED',
+        expectedStatus: 429,
+      },
+      {
+        label: 'read_INT',
+        runId: 'stg_p2410_p6d_rdint',
+        phase: 'read',
+        errType: 'INTERNAL_ERROR',
+        expectedCode: 'CLEANUP_INCOMPLETE_KV_ERROR',
+        expectedStatus: 503,
+      },
+      {
+        label: 'del_RL',
+        runId: 'stg_p2410_p6d_dlrl',
+        phase: 'delete',
+        errType: 'RATE_LIMITED',
+        expectedCode: 'CLEANUP_INCOMPLETE_RATE_LIMITED',
+        expectedStatus: 429,
+      },
+      {
+        label: 'del_INT',
+        runId: 'stg_p2410_p6d_dlint',
+        phase: 'delete',
+        errType: 'INTERNAL_ERROR',
+        expectedCode: 'CLEANUP_INCOMPLETE_KV_ERROR',
+        expectedStatus: 503,
+      },
+    ];
+
+    for (const tc of p6dCases) {
+      await kvStore.set('stg:p6d:active_run_id', tc.runId);
+      // Pre-seed SQLite canary rows in stg_probe_control and stg_probe_events
+      sqlite
+        .prepare(
+          `INSERT INTO stg_probe_control (id, run_id, kind, item_key, owner_telegram_id, probe, status, payload_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          `${tc.runId}:run_summary:p6d_order_canary`,
+          tc.runId,
+          'run_summary',
+          'p6d_order_canary',
+          String(OWNER_ID),
+          'P1',
+          'completed',
+          '{"canary":"p6d_ordering"}',
+          iso,
+          iso
+        );
+      sqlite
+        .prepare(
+          `INSERT INTO stg_probe_events (run_id, kind, step_key, payload_json, created_at)
+           VALUES (?, ?, ?, ?, ?)`
+        )
+        .run(tc.runId, 'p6d_order_canary', 'step_canary', '{"canary":true}', iso);
+
+      let readCount = 0;
+      const epFail = createAdminSyntheticProbesHandler({
+        db,
+        kv: {
+          async get(key: string, opts?: { consistent?: boolean }) {
+            if (key === 'stg:p6d:active_run_id') {
+              readCount += 1;
+              // 1st read is inside runProbeP6 -> return null so endpoint's P6D block executes
+              if (readCount === 1) return null;
+              if (tc.phase === 'read') {
+                throw makeSecretKvError(tc.errType, `p6d_${tc.label}`);
+              }
+              return tc.runId;
+            }
+            return kvStore.get(key, opts);
+          },
+          async set(k: string, v: unknown) {
+            return kvStore.set(k, v);
+          },
+          async delete(key: string) {
+            if (key === 'stg:p6d:active_run_id' && tc.phase === 'delete') {
+              throw makeSecretKvError(tc.errType, `p6d_${tc.label}`);
+            }
+            return kvStore.delete(key);
+          },
+        },
+        nowClock: () => ({ ms: nowSec * 1000, sec: nowSec, iso }),
+      }) as (payload: Record<string, unknown>, ctx: unknown) => Promise<any>;
+
+      const chFail = await epFail(
+        { action: 'issueChallenge', runId: tc.runId, probe: 'ALL', targetAction: 'cleanup' },
+        ctx
+      );
+      let caught: any = null;
+      try {
+        await epFail(
+          { action: 'cleanup', runId: tc.runId, probe: 'ALL', challenge: chFail.challenge },
+          ctx
+        );
+      } catch (e) {
+        caught = e;
+      }
+
+      expect(caught, `${tc.label}: must throw EndpointError`).toBeInstanceOf(EndpointError);
+      expect(caught.message, `${tc.label}: error code`).toBe(tc.expectedCode);
+      expect(caught.parameters?.status, `${tc.label}: HTTP status`).toBe(tc.expectedStatus);
+      expect(caught.parameters?.cleaned, `${tc.label}: cleaned must be false`).toBe(false);
+      expect(caught.parameters?.cleanedProbes?.P6D_ARMING_KEY?.cleaned).toBe(false);
+      expect(caught.parameters?.cleanedProbes?.P6D_ARMING_KEY?.passed).toBe(false);
+      expect(JSON.stringify(caught.parameters ?? {})).not.toContain(secretLeak);
+      expect(JSON.stringify(caught.parameters ?? {})).toContain('Bearer [REDACTED]');
+
+      // CRITICAL F-01 PROOF: Both SQLite canary rows MUST survive every failed P6D cleanup
+      const ctrlRows = sqlite
+        .prepare('SELECT id FROM stg_probe_control WHERE run_id = ? AND kind = ?')
+        .all(tc.runId, 'run_summary');
+      const evtRows = sqlite
+        .prepare('SELECT id FROM stg_probe_events WHERE run_id = ? AND kind = ?')
+        .all(tc.runId, 'p6d_order_canary');
+      expect(ctrlRows.length, `${tc.label}: stg_probe_control canary must survive`).toBe(1);
+      expect(evtRows.length, `${tc.label}: stg_probe_events canary must survive`).toBe(1);
+      expect(await kvStore.get('stg:p6d:active_run_id', { consistent: true })).toBe(tc.runId);
+
+      // Now clear the fault: cleanup succeeds and removes BOTH canary rows and arming key
+      const epClean = createAdminSyntheticProbesHandler({
+        db,
+        kv: kvStore,
+        nowClock: () => ({ ms: nowSec * 1000, sec: nowSec, iso }),
+      }) as (payload: Record<string, unknown>, ctx: unknown) => Promise<any>;
+      const chClean = await epClean(
+        { action: 'issueChallenge', runId: tc.runId, probe: 'ALL', targetAction: 'cleanup' },
+        ctx
+      );
+      const cleanRes = await epClean(
+        { action: 'cleanup', runId: tc.runId, probe: 'ALL', challenge: chClean.challenge },
+        ctx
+      );
+      expect(cleanRes.ok, `${tc.label}: retry cleanup succeeds`).toBe(true);
+      expect(await kvStore.get('stg:p6d:active_run_id', { consistent: true })).toBeNull();
+      expect(
+        sqlite
+          .prepare('SELECT id FROM stg_probe_control WHERE run_id = ? AND kind = ?')
+          .all(tc.runId, 'run_summary').length
+      ).toBe(0);
+      expect(
+        sqlite
+          .prepare('SELECT id FROM stg_probe_events WHERE run_id = ? AND kind = ?')
+          .all(tc.runId, 'p6d_order_canary').length
+      ).toBe(0);
+    }
+
+    // ------------------------------------------------------------------------
+    // 40B. F-02: Adversarial KV classifier matrix (isKvNotFoundError &
+    // isKvRateLimitedError + serializeSafeError null-prototype safety)
+    // ------------------------------------------------------------------------
+    const throwingTypeGetter = {};
+    Object.defineProperty(throwingTypeGetter, 'type', {
+      enumerable: true,
+      get() {
+        throw new Error('throwing type getter');
+      },
+    });
+    const throwingConflictStatusGetter: Record<string, unknown> = { type: 'NOT_FOUND' };
+    Object.defineProperty(throwingConflictStatusGetter, 'status', {
+      enumerable: true,
+      get() {
+        throw new Error('throwing status getter');
+      },
+    });
+    const throwingRlCodeGetter: Record<string, unknown> = { type: 'RATE_LIMITED' };
+    Object.defineProperty(throwingRlCodeGetter, 'code', {
+      enumerable: true,
+      get() {
+        throw new Error('throwing code getter');
+      },
+    });
+    const hostileProxy = new Proxy(
+      {},
+      {
+        getOwnPropertyDescriptor() {
+          throw new Error('hostile proxy trap');
+        },
+      }
+    );
+
+    const mustRejectBoth: Array<[string, unknown]> = [
+      // Conflicting NOT_FOUND combinations
+      ['type_NOT_FOUND_code_INTERNAL', { type: 'NOT_FOUND', code: 'INTERNAL_ERROR' }],
+      ['type_NOT_FOUND_status_500', { type: 'NOT_FOUND', status: 500 }],
+      ['code_NOT_FOUND_status_503', { code: 'NOT_FOUND', status: 503 }],
+      ['status_404_statusCode_500', { status: 404, statusCode: 500 }],
+      ['type_NOT_FOUND_status_429', { type: 'NOT_FOUND', status: 429 }],
+      ['msg_INTERNAL_and_not_found', new Error('INTERNAL_ERROR: key not found in shard')],
+      ['msg_FORBIDDEN_and_NOT_FOUND', new Error('FORBIDDEN: NOT_FOUND in ACL')],
+      // Conflicting RATE_LIMITED combinations
+      ['type_RL_code_INTERNAL', { type: 'RATE_LIMITED', code: 'INTERNAL_ERROR' }],
+      ['type_RL_status_500', { type: 'RATE_LIMITED', status: 500 }],
+      ['code_RL_status_503', { code: 'RATE_LIMITED', status: 503 }],
+      ['status_429_statusCode_500', { status: 429, statusCode: 500 }],
+      ['type_INTERNAL_status_429', { type: 'INTERNAL_ERROR', status: 429 }],
+      ['msg_INTERNAL_and_RL', new Error('INTERNAL_ERROR: RATE_LIMITED upstream')],
+      // Non-primitive / coercion values
+      ['array_type_NOT_FOUND', { type: ['NOT_FOUND'] }],
+      ['array_type_RL', { type: ['RATE_LIMITED'] }],
+      ['array_status_404', { status: [404] }],
+      ['array_status_429', { status: [429] }],
+      ['valueOf_status_404', { status: { valueOf: () => 404 } }],
+      ['valueOf_status_429', { status: { valueOf: () => 429 } }],
+      ['fn_type_NOT_FOUND', { type: () => 'NOT_FOUND' }],
+      ['fn_code_RL', { code: () => 'RATE_LIMITED' }],
+      ['symbol_type', { type: Symbol('NOT_FOUND') }],
+      ['status_NaN', { status: Number.NaN }],
+      ['status_Infinity', { status: Number.POSITIVE_INFINITY }],
+      // Inherited properties
+      ['inherited_type_NOT_FOUND', Object.create({ type: 'NOT_FOUND' })],
+      ['inherited_status_404', Object.create({ status: 404 })],
+      ['inherited_type_RL', Object.create({ type: 'RATE_LIMITED' })],
+      ['inherited_status_429', Object.create({ status: 429 })],
+      ['inherited_err_msg_NOT_FOUND', Object.create(new Error('KV key not found'))],
+      ['inherited_err_msg_RL', Object.create(new Error('RATE_LIMITED'))],
+      // Null-prototype objects & values
+      ['null_proto_obj', Object.create(null)],
+      ['null_proto_type', { type: Object.create(null) }],
+      ['null_proto_code', { code: Object.create(null) }],
+      ['null_proto_status', { status: Object.create(null) }],
+      ['null_proto_desc', { description: Object.create(null) }],
+      // Throwing getters & hostile proxies
+      ['throwing_type_getter', throwingTypeGetter],
+      ['throwing_conflict_status_getter', throwingConflictStatusGetter],
+      ['throwing_rl_code_getter', throwingRlCodeGetter],
+      ['hostile_proxy', hostileProxy],
+      // Generic errors & unknown KvError
+      ['generic_error', new Error('unexpected backend failure')],
+      ['unknown_kv_error', { name: 'KvError', type: 'UNKNOWN_BACKEND_FAULT' }],
+      ['null', null],
+      ['undefined', undefined],
+      ['empty_obj', {}],
+      ['plain_obj_msg_404', { message: 'key not found' }],
+    ];
+
+    for (const [label, input] of mustRejectBoth) {
+      expect(() => isKvNotFoundError(input), `isKvNotFoundError must not throw on ${label}`).not.toThrow();
+      expect(() => isKvRateLimitedError(input), `isKvRateLimitedError must not throw on ${label}`).not.toThrow();
+      expect(() => serializeSafeError(input), `serializeSafeError must not throw on ${label}`).not.toThrow();
+      expect(isKvNotFoundError(input), `isKvNotFoundError must reject ${label}`).toBe(false);
+      expect(isKvRateLimitedError(input), `isKvRateLimitedError must reject ${label}`).toBe(false);
+    }
+
+    // Valid NOT_FOUND representations
+    const validNotFound: unknown[] = [
+      { name: 'KvError', type: 'NOT_FOUND' },
+      { name: 'KvError', code: 'KEY_NOT_FOUND' },
+      { type: 'NOT_FOUND', code: 'KEY_NOT_FOUND', status: 404, statusCode: 404 },
+      { status: 404 },
+      { statusCode: '404' },
+      new Error('KV key not found'),
+      { description: 'NOT_FOUND' },
+    ];
+    for (const input of validNotFound) {
+      expect(isKvNotFoundError(input)).toBe(true);
+      expect(isKvRateLimitedError(input)).toBe(false);
+    }
+
+    // Valid RATE_LIMITED representations
+    const validRateLimited: unknown[] = [
+      { name: 'KvError', type: 'RATE_LIMITED' },
+      { name: 'KvError', code: 'TOO_MANY_REQUESTS' },
+      { type: 'RATE_LIMITED', status: 429, statusCode: 429 },
+      { status: 429 },
+      { statusCode: '429' },
+      new Error('RATE_LIMITED exceeded'),
+      { description: 'HTTP 429' },
+    ];
+    for (const input of validRateLimited) {
+      expect(isKvRateLimitedError(input)).toBe(true);
+      expect(isKvNotFoundError(input)).toBe(false);
+    }
+
+    // ------------------------------------------------------------------------
+    // 40C. F-03A: Backup checkpoint read propagates SQLite SELECT errors
+    // instead of swallowing them; corrupt JSON remains isolated.
+    // ------------------------------------------------------------------------
+    const runCpErr = 'stg_p2410_cp_sel';
+    await runProbeBackup(
+      { runId: runCpErr, action: 'backup_seed', parentCount: 2, childrenPerParent: 1, rowsPerChunk: 2 },
+      { db, kv: kvStore }
+    );
+    const selectFailingDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === 'select') {
+          return () => ({
+            from() {
+              return {
+                where() {
+                  return Promise.reject(new Error('SQLITE_CORRUPT_CHECKPOINT_SELECT'));
+                },
+              };
+            },
+          });
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    await expect(
+      runProbeBackup({ runId: runCpErr, action: 'cleanup' }, { db: selectFailingDb, kv: kvStore })
+    ).rejects.toThrow('SQLITE_CORRUPT_CHECKPOINT_SELECT');
+
+    // Corrupt checkpoint JSON (without DB failure) is still safely isolated by readCheckpoint
+    sqlite
+      .prepare(
+        `UPDATE stg_probe_control SET payload_json = '{not-valid-json'
+         WHERE run_id = ? AND kind = 'backup_checkpoint' AND item_key = 'export'`
+      )
+      .run(runCpErr);
+    const cpCorruptCleanup = await runProbeBackup(
+      { runId: runCpErr, action: 'cleanup' },
+      { db, kv: kvStore }
+    );
+    expect(cpCorruptCleanup.cleaned).toBe(true);
+    expect(cpCorruptCleanup.passed).toBe(true);
+
+    // ------------------------------------------------------------------------
+    // 40D. F-03B: P6F blob cleanup reports RATE_LIMITED and INTERNAL_ERROR
+    // without false success and preserves primary get error when both fail.
+    // ------------------------------------------------------------------------
+    for (const delErrType of ['RATE_LIMITED', 'INTERNAL_ERROR'] as const) {
+      const runP6fDel = `stg_p2410_p6f_${delErrType === 'RATE_LIMITED' ? 'rl' : 'int'}`;
+      const p6fRes = await runProbeP6(
+        { runId: runP6fDel, action: 'p6f_ceilings' },
+        {
+          db,
+          kv: {
+            async get(k: string, opts?: { consistent?: boolean }) {
+              return kvStore.get(k, opts);
+            },
+            async set(k: string, v: unknown) {
+              return kvStore.set(k, v);
+            },
+            async delete(k: string) {
+              if (k === `stg:p6f:${runP6fDel}:blob`) {
+                throw makeSecretKvError(delErrType, 'p6f_blob_delete');
+              }
+              return kvStore.delete(k);
+            },
+          },
+        }
+      );
+      expect(p6fRes.passed, `P6F must NOT report passed on ${delErrType} blob delete`).toBe(false);
+      expect(p6fRes.cleaned, `P6F must report cleaned=false on ${delErrType}`).toBe(false);
+      expect(p6fRes.checks?.blobCleanup?.cleaned).toBe(false);
+      expect(p6fRes.checks?.blobCleanup?.errorKind).toBe(
+        delErrType === 'RATE_LIMITED' ? 'RATE_LIMITED' : 'KV_ERROR'
+      );
+      expect(JSON.stringify(p6fRes)).not.toContain(secretLeak);
+      expect(JSON.stringify(p6fRes)).toContain('Bearer [REDACTED]');
+      expect(await kvStore.get(`stg:p6f:${runP6fDel}:blob`, { consistent: true })).not.toBeNull();
+      await kvStore.delete(`stg:p6f:${runP6fDel}:blob`);
+    }
+
+    // Both primary get AND blob delete fail -> primary error preserved AND incomplete cleanup reported
+    const runP6fBoth = 'stg_p2410_p6f_both';
+    const p6fBothRes = await runProbeP6(
+      { runId: runP6fBoth, action: 'p6f_ceilings' },
+      {
+        db,
+        kv: {
+          async get(k: string) {
+            if (k === `stg:p6f:${runP6fBoth}:blob`) {
+              throw Object.assign(new Error(`PRIMARY_GET_FAULT Bearer ${secretLeak}`), {
+                name: 'KvError',
+                type: 'UNAVAILABLE',
+              });
+            }
+            return kvStore.get(k);
+          },
+          async set(k: string, v: unknown) {
+            return kvStore.set(k, v);
+          },
+          async delete(k: string) {
+            if (k === `stg:p6f:${runP6fBoth}:blob`) {
+              throw makeSecretKvError('INTERNAL_ERROR', 'p6f_both_delete');
+            }
+            return kvStore.delete(k);
+          },
+        },
+      }
+    );
+    expect(p6fBothRes.passed).toBe(false);
+    expect(p6fBothRes.cleaned).toBe(false);
+    expect(p6fBothRes.checks?.error?.code).toBe('UNAVAILABLE');
+    expect(p6fBothRes.checks?.error?.message).toContain('PRIMARY_GET_FAULT');
+    expect(p6fBothRes.checks?.blobCleanup?.cleaned).toBe(false);
+    expect(p6fBothRes.checks?.blobCleanup?.errorKind).toBe('KV_ERROR');
+    expect(JSON.stringify(p6fBothRes)).not.toContain(secretLeak);
+    await kvStore.delete(`stg:p6f:${runP6fBoth}:blob`);
+
+    // ------------------------------------------------------------------------
+    // 40E. Endpoint backup_seed non-rate-limited KV failure -> HTTP 503,
+    // seeded: false, cleaned: false, zero run_summary persisted, intact SQLite
+    // & KV, and clean idempotent retry.
+    // ------------------------------------------------------------------------
+    const runSeed503 = 'stg_p2410_seed503';
+    await runProbeBackup(
+      { runId: runSeed503, action: 'backup_seed', parentCount: 2, childrenPerParent: 2, rowsPerChunk: 2 },
+      { db, kv: kvStore }
+    );
+    let seed503ExpDone = false;
+    while (!seed503ExpDone) {
+      const exp = await runProbeBackup(
+        { runId: runSeed503, action: 'export_step', maxChunksPerStep: 5 },
+        { db, kv: kvStore }
+      );
+      seed503ExpDone = Boolean(exp.done);
+    }
+    const seed503ParentsBefore = sqlite
+      .prepare('SELECT id, label FROM stg_backup_parents WHERE run_id = ? ORDER BY id')
+      .all(runSeed503);
+    const seed503ChildrenBefore = sqlite
+      .prepare('SELECT id FROM stg_backup_children WHERE run_id = ? ORDER BY id')
+      .all(runSeed503);
+    const seed503SummariesBefore = sqlite
+      .prepare('SELECT id FROM stg_probe_control WHERE run_id = ? AND kind = ?')
+      .all(runSeed503, 'run_summary');
+    expect(seed503SummariesBefore.length).toBe(0);
+
+    const epSeed503 = createAdminSyntheticProbesHandler({
+      db,
+      kv: {
+        async get(k: string, opts?: { consistent?: boolean }) {
+          return kvStore.get(k, opts);
+        },
+        async set(k: string, v: unknown) {
+          return kvStore.set(k, v);
+        },
+        async delete(k: string) {
+          if (k === `stg:backup:${runSeed503}:manifest`) {
+            throw makeSecretKvError('INTERNAL_ERROR', 'seed503_manifest_delete');
+          }
+          return kvStore.delete(k);
+        },
+      },
+      nowClock: () => ({ ms: nowSec * 1000, sec: nowSec, iso }),
+    }) as (payload: Record<string, unknown>, ctx: unknown) => Promise<any>;
+
+    const chSeed503 = await epSeed503(
+      { action: 'issueChallenge', runId: runSeed503, probe: 'BACKUP', targetAction: 'backup_seed' },
+      ctx
+    );
+    let seed503Err: any = null;
+    try {
+      await epSeed503(
+        {
+          action: 'backup_seed',
+          runId: runSeed503,
+          probe: 'BACKUP',
+          challenge: chSeed503.challenge,
+          params: { parentCount: 4, childrenPerParent: 2 },
+        },
+        ctx
+      );
+    } catch (e) {
+      seed503Err = e;
+    }
+
+    expect(seed503Err).toBeInstanceOf(EndpointError);
+    expect(seed503Err.message).toBe('CLEANUP_INCOMPLETE_KV_ERROR');
+    expect(seed503Err.parameters?.status).toBe(503);
+    expect(seed503Err.parameters?.seeded).toBe(false);
+    expect(seed503Err.parameters?.cleaned).toBe(false);
+    expect(JSON.stringify(seed503Err.parameters ?? {})).not.toContain(secretLeak);
+    expect(JSON.stringify(seed503Err.parameters ?? {})).toContain('Bearer [REDACTED]');
+
+    // Zero run_summary persisted, SQLite rows & KV manifest completely untouched
+    expect(
+      sqlite
+        .prepare('SELECT id FROM stg_probe_control WHERE run_id = ? AND kind = ?')
+        .all(runSeed503, 'run_summary').length
+    ).toBe(0);
+    expect(
+      sqlite
+        .prepare('SELECT id, label FROM stg_backup_parents WHERE run_id = ? ORDER BY id')
+        .all(runSeed503)
+    ).toEqual(seed503ParentsBefore);
+    expect(
+      sqlite
+        .prepare('SELECT id FROM stg_backup_children WHERE run_id = ? ORDER BY id')
+        .all(runSeed503)
+    ).toEqual(seed503ChildrenBefore);
+    expect(await kvStore.get(`stg:backup:${runSeed503}:manifest`, { consistent: true })).not.toBeNull();
+
+    // Retry after clearing fault succeeds idempotently and persists summary
+    const epSeed503Ok = createAdminSyntheticProbesHandler({
+      db,
+      kv: kvStore,
+      nowClock: () => ({ ms: nowSec * 1000, sec: nowSec, iso }),
+    }) as (payload: Record<string, unknown>, ctx: unknown) => Promise<any>;
+    const chSeed503Retry = await epSeed503Ok(
+      { action: 'issueChallenge', runId: runSeed503, probe: 'BACKUP', targetAction: 'backup_seed' },
+      ctx
+    );
+    const seed503RetryRes = await epSeed503Ok(
+      {
+        action: 'backup_seed',
+        runId: runSeed503,
+        probe: 'BACKUP',
+        challenge: chSeed503Retry.challenge,
+        params: { parentCount: 4, childrenPerParent: 2 },
+      },
+      ctx
+    );
+    expect(seed503RetryRes.ok).toBe(true);
+    expect(seed503RetryRes.result?.passed).toBe(true);
+    expect(
+      sqlite.prepare('SELECT id FROM stg_backup_parents WHERE run_id = ?').all(runSeed503).length
+    ).toBe(4);
+    expect(
+      sqlite
+        .prepare('SELECT id FROM stg_probe_control WHERE run_id = ? AND kind = ?')
+        .all(runSeed503, 'run_summary').length
+    ).toBe(1);
   });
 });

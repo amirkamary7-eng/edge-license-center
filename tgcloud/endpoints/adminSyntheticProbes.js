@@ -1167,14 +1167,45 @@ export function createAdminSyntheticProbesHandler(deps = {}) {
 
       const cleanedProbes = {};
       if (probe === 'ALL') {
+        // 1. Run all prerequisite probe cleanup operations
         cleanedProbes.P1 = await runProbeP1({ runId, action: 'cleanup' }, probeDeps);
         cleanedProbes.P2 = await runProbeP2({ runId, action: 'cleanup' }, probeDeps);
         cleanedProbes.P3 = await runProbeP3({ runId, action: 'cleanup' }, probeDeps);
         cleanedProbes.P4 = await runProbeP4({ runId, action: 'cleanup' }, probeDeps);
         cleanedProbes.P5 = await runProbeP5({ runId, action: 'cleanup' }, probeDeps);
-        cleanedProbes.P6 = await runProbeP6({ runId, action: 'cleanup' }, probeDeps);
         cleanedProbes.BACKUP = await runProbeBackup({ runId, action: 'cleanup' }, probeDeps);
-        const incompleteAllResults = [cleanedProbes.P6, cleanedProbes.BACKUP].filter(
+
+        // 2. Execute P6 cleanup
+        cleanedProbes.P6 = await runProbeP6({ runId, action: 'cleanup' }, probeDeps);
+
+        // 3. Execute P6D arming-key consistent KV read/delete BEFORE any full SQLite wipe
+        // (skip only if P6 cleanup already failed on the same arming key)
+        if (cleanedProbes.P6?.cleaned !== false) {
+          try {
+            const armed = await kv.get('stg:p6d:active_run_id', { consistent: true });
+            if (armed === runId) {
+              await deleteSyntheticKvKey(kv, 'stg:p6d:active_run_id');
+            }
+          } catch (err) {
+            if (!isKvNotFoundError(err)) {
+              const rateLimited = isKvRateLimitedError(err);
+              const safeErr = serializeSafeError(err);
+              cleanedProbes.P6D_ARMING_KEY = {
+                probe: 'P6D',
+                action: 'cleanup',
+                runId,
+                cleaned: false,
+                passed: false,
+                errorKind: rateLimited ? 'RATE_LIMITED' : 'KV_ERROR',
+                error: safeErr,
+              };
+            }
+            // Verified missing KV key: treat as already absent
+          }
+        }
+
+        // 4-5. Validate EVERY cleanup result; abort with sanitized HTTP 429/503 BEFORE any SQLite wipe
+        const incompleteAllResults = Object.values(cleanedProbes).filter(
           (res) => res?.cleaned === false
         );
         if (incompleteAllResults.length > 0) {
@@ -1186,41 +1217,16 @@ export function createAdminSyntheticProbesHandler(deps = {}) {
             probe,
             cleanedProbes,
             failedResult: primaryFailure,
-            fallbackPrefix: 'Synthetic probe KV cleanup',
+            fallbackPrefix:
+              primaryFailure === cleanedProbes.P6D_ARMING_KEY
+                ? 'Synthetic P6D arming-key KV cleanup'
+                : 'Synthetic probe KV cleanup',
           });
         }
-        // Remove all remaining synthetic control records (worker_slots, summaries, challenges) for this runId
+
+        // 6. Only after ALL probe and P6D KV cleanups succeed, execute the 11-table synthetic SQLite wipe
         for (const [, tableObj] of SYNTHETIC_TABLE_OBJECTS) {
           await db.delete(tableObj).where(eq(tableObj.runId, runId));
-        }
-        // Consistent KV check for synthetic P6D arming key cleanup (fail closed on any non-NOT_FOUND KV error)
-        try {
-          const armed = await kv.get('stg:p6d:active_run_id', { consistent: true });
-          if (armed === runId) {
-            await deleteSyntheticKvKey(kv, 'stg:p6d:active_run_id');
-          }
-        } catch (err) {
-          if (!isKvNotFoundError(err)) {
-            const rateLimited = isKvRateLimitedError(err);
-            const safeErr = serializeSafeError(err);
-            cleanedProbes.P6D_ARMING_KEY = {
-              probe: 'P6D',
-              action: 'cleanup',
-              runId,
-              cleaned: false,
-              passed: false,
-              errorKind: rateLimited ? 'RATE_LIMITED' : 'KV_ERROR',
-              error: safeErr,
-            };
-            throwIncompleteCleanupError({
-              runId,
-              probe,
-              cleanedProbes,
-              failedResult: cleanedProbes.P6D_ARMING_KEY,
-              fallbackPrefix: 'Synthetic P6D arming-key KV cleanup',
-            });
-          }
-          // Verified missing KV key: treat as already absent
         }
       } else {
         cleanedProbes[probe] = await dispatchProbe(probe, 'cleanup', runId, {}, probeDeps);

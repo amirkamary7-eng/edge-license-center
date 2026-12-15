@@ -501,19 +501,15 @@ async function cleanupBackupRun(db, kv, runId, progress = { deletedChunks: 0 }) 
     }
   }
 
-  // 3. Check export checkpoint in DB
-  try {
-    const exportCp = await readCheckpoint(db, runId, 'export');
-    if (exportCp?.data) {
-      if (typeof exportCp.data.nextChunkIndex === 'number') {
-        knownMaxChunks = Math.max(knownMaxChunks, exportCp.data.nextChunkIndex + 4);
-      }
-      if (Array.isArray(exportCp.data.chunks)) {
-        knownMaxChunks = Math.max(knownMaxChunks, exportCp.data.chunks.length + 4);
-      }
+  // 3. Check export checkpoint in DB (JSON corruption is isolated inside readCheckpoint; DB/SELECT errors propagate)
+  const exportCp = await readCheckpoint(db, runId, 'export');
+  if (exportCp?.data) {
+    if (typeof exportCp.data.nextChunkIndex === 'number') {
+      knownMaxChunks = Math.max(knownMaxChunks, exportCp.data.nextChunkIndex + 4);
     }
-  } catch {
-    // ignore corrupt checkpoint JSON
+    if (Array.isArray(exportCp.data.chunks)) {
+      knownMaxChunks = Math.max(knownMaxChunks, exportCp.data.chunks.length + 4);
+    }
   }
 
   knownMaxChunks = Math.min(knownMaxChunks, MAX_CLEANUP_CHUNK_SCAN);
