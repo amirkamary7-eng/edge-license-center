@@ -1,0 +1,285 @@
+name: Docker Restart Persistence Verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: 'Git ref or commit SHA to validate (defaults to checked-out commit)'
+        required: false
+        default: ''
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'deploy/Dockerfile'
+      - 'server.ts'
+      - 'src/server/db/**'
+      - 'src/server/bot/runtime/**'
+      - 'src/server/config/env.ts'
+      - '.github/workflows/docker-restart-persistence.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-restart-persistence-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docker-restart-persistence:
+    name: Verify Real Docker /data Volume Restart Persistence
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository (pinned action commit)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.inputs.target_ref || github.sha }}
+
+      - name: Verify checked-out commit and Dockerfile paths
+        run: |
+          set -euo pipefail
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          echo "Tested Commit SHA: ${COMMIT_SHA}"
+          echo "Workflow Run URL: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          test -f deploy/Dockerfile
+          test -f package.json
+          test -f package-lock.json
+          grep -q 'ENV SQLITE_DB_PATH=/data/edge_license_center.sqlite' deploy/Dockerfile
+          grep -q 'ENV BOT_OPERATIONAL_DB_PATH=/data/staging_bot_operational.sqlite' deploy/Dockerfile
+          grep -q 'VOLUME \["/data"\]' deploy/Dockerfile
+
+      - name: Set up Docker Buildx (pinned action commit)
+        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
+
+      - name: Build production image from deploy/Dockerfile (no push)
+        env:
+          DOCKER_BUILDKIT: '1'
+        run: |
+          set -euo pipefail
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          IMAGE_TAG="edge-license-center:p47-${COMMIT_SHA}"
+          docker build \
+            --progress=plain \
+            -f deploy/Dockerfile \
+            -t "${IMAGE_TAG}" \
+            .
+          IMAGE_ID="$(docker image inspect "${IMAGE_TAG}" --format '{{.Id}}')"
+          test -n "${IMAGE_ID}"
+          echo "IMAGE_TAG=${IMAGE_TAG}" >> "${GITHUB_ENV}"
+          echo "IMAGE_ID=${IMAGE_ID}" >> "${GITHUB_ENV}"
+          echo "Built Image ID: ${IMAGE_ID}"
+
+      - name: Execute real Docker /data restart-persistence test across both SQLite DBs
+        run: |
+          set -euo pipefail
+          VOLUME_NAME="edge-p47-data-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          C1_NAME="edge-p47-c1-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          C2_NAME="edge-p47-c2-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          MARKER="p47-persist-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$(openssl rand -hex 6)"
+          SYNTH_TG_ID="99000047$(printf '%s' "${GITHUB_RUN_ID}" | tail -c 6)"
+
+          cleanup() {
+            echo "=== Running guaranteed Docker cleanup ==="
+            docker rm -f "${C1_NAME}" "${C2_NAME}" >/dev/null 2>&1 || true
+            docker volume rm -f "${VOLUME_NAME}" >/dev/null 2>&1 || true
+            docker rmi -f "${IMAGE_TAG}" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          echo "=== Step 1: Create isolated persistent Docker volume ==="
+          docker volume create "${VOLUME_NAME}" >/dev/null
+          VOL_BEFORE_JSON="$(docker volume inspect "${VOLUME_NAME}" --format '{{.Name}}|{{.Mountpoint}}|{{.CreatedAt}}')"
+          echo "Volume Before Container 1: ${VOL_BEFORE_JSON}"
+
+          EPHEMERAL_SECRET_1="$(openssl rand -hex 36)"
+          echo "=== Step 2: Start Container 1 using pinned Image ID and /data volume ==="
+          docker run -d \
+            --name "${C1_NAME}" \
+            -p 127.0.0.1:13001:3000 \
+            -v "${VOLUME_NAME}:/data" \
+            -e NODE_ENV=production \
+            -e PORT=3000 \
+            -e SQLITE_DB_PATH=/data/edge_license_center.sqlite \
+            -e BOT_OPERATIONAL_DB_PATH=/data/staging_bot_operational.sqlite \
+            -e SQLITE_BACKUP_DIR=/data/backups \
+            -e PAYMENT_VERIFICATION_MODE=DRY_RUN \
+            -e LICENSE_ISSUANCE_MODE=DRY_RUN \
+            -e TELEGRAM_BOT_SEND_ENABLED=false \
+            -e SCHEDULER_ENABLED=false \
+            -e ALLOW_PHASE0_PREVIEW_SESSION=false \
+            -e SESSION_SECRET="${EPHEMERAL_SECRET_1}" \
+            "${IMAGE_ID}" >/dev/null
+          unset EPHEMERAL_SECRET_1
+
+          READY_1=0
+          for _ in $(seq 1 25); do
+            if curl -fsS http://127.0.0.1:13001/api/v1/health >/tmp/p47_health1.json 2>/dev/null; then
+              READY_1=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "${READY_1}" -ne 1 ]; then
+            docker logs "${C1_NAME}" || true
+            exit 1
+          fi
+          echo "Container 1 Health: $(cat /tmp/p47_health1.json)"
+
+          C1_IMAGE_ID="$(docker inspect "${C1_NAME}" --format '{{.Image}}')"
+          C1_MOUNT_SRC="$(docker inspect "${C1_NAME}" --format '{{range .Mounts}}{{.Name}}:{{.Source}}:{{.Destination}}{{end}}')"
+          echo "Container 1 Image: ${C1_IMAGE_ID}"
+          echo "Container 1 Mount: ${C1_MOUNT_SRC}"
+          test "${C1_IMAGE_ID}" = "${IMAGE_ID}"
+          echo "${C1_MOUNT_SRC}" | grep -q "^${VOLUME_NAME}:.*:/data$"
+
+          echo "=== Step 3: Insert and verify synthetic records in BOTH DBs before restart ==="
+          docker exec -e MARKER="${MARKER}" -e SYNTH_TG_ID="${SYNTH_TG_ID}" "${C1_NAME}" node --input-type=module -e '
+            import Database from "better-sqlite3";
+            import fs from "fs";
+
+            const marker = process.env.MARKER;
+            const tgId = process.env.SYNTH_TG_ID;
+            const now = new Date().toISOString();
+            const expressPath = "/data/edge_license_center.sqlite";
+            const botPath = "/data/staging_bot_operational.sqlite";
+
+            const expressReal = fs.realpathSync(expressPath);
+            const botReal = fs.realpathSync(botPath);
+            if (expressReal === botReal) throw new Error("DB path collision");
+
+            const edb = new Database(expressPath);
+            edb.pragma("foreign_keys = ON");
+            edb.prepare(
+              "INSERT INTO users (telegram_id, username, first_name, language_code, status) VALUES (?, ?, ?, ?, ?)"
+            ).run(tgId, "p47_" + marker, "Phase47User", "en", "active");
+            edb.prepare(
+              "INSERT INTO audit_logs (actor_type, actor_id, action, entity_type, entity_id, severity, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?)"
+            ).run("system", "p47_docker_test", "P47_PERSIST_MARKER", "persistence_check", marker, "info", JSON.stringify({ marker }));
+            const eUser = edb.prepare("SELECT id, telegram_id, username, status FROM users WHERE telegram_id = ?").get(tgId);
+            const eAudit = edb.prepare("SELECT id, action, entity_id FROM audit_logs WHERE entity_id = ?").get(marker);
+            edb.close();
+
+            const bdb = new Database(botPath);
+            bdb.pragma("foreign_keys = ON");
+            bdb.prepare(
+              "INSERT INTO bot_known_chats (chat_id, telegram_id, last_seen_at) VALUES (?, ?, ?)"
+            ).run("chat_" + marker, tgId, now);
+            bdb.prepare(
+              "INSERT INTO bot_operational_flags (key, value_json, updated_by, updated_at) VALUES (?, ?, ?, ?)"
+            ).run("p47_marker_" + marker, JSON.stringify({ marker, verifiedBeforeRestart: true }), "p47_docker_test", now);
+            const bChat = bdb.prepare("SELECT chat_id, telegram_id FROM bot_known_chats WHERE chat_id = ?").get("chat_" + marker);
+            const bFlag = bdb.prepare("SELECT key, value_json FROM bot_operational_flags WHERE key = ?").get("p47_marker_" + marker);
+            bdb.close();
+
+            console.log("BEFORE_RESTART_EVIDENCE:", JSON.stringify({ eUser, eAudit, bChat, bFlag, expressReal, botReal }));
+          '
+
+          echo "=== Step 4: Stop and remove Container 1 WITHOUT deleting volume ==="
+          docker stop -t 15 "${C1_NAME}" >/dev/null
+          docker rm "${C1_NAME}" >/dev/null
+          VOL_BETWEEN_JSON="$(docker volume inspect "${VOLUME_NAME}" --format '{{.Name}}|{{.Mountpoint}}|{{.CreatedAt}}')"
+          echo "Volume After Container 1 Removal: ${VOL_BETWEEN_JSON}"
+          test "${VOL_BEFORE_JSON}" = "${VOL_BETWEEN_JSON}"
+
+          EPHEMERAL_SECRET_2="$(openssl rand -hex 36)"
+          echo "=== Step 5: Start Container 2 with EXACT SAME Image ID and EXACT SAME volume ==="
+          docker run -d \
+            --name "${C2_NAME}" \
+            -p 127.0.0.1:13002:3000 \
+            -v "${VOLUME_NAME}:/data" \
+            -e NODE_ENV=production \
+            -e PORT=3000 \
+            -e SQLITE_DB_PATH=/data/edge_license_center.sqlite \
+            -e BOT_OPERATIONAL_DB_PATH=/data/staging_bot_operational.sqlite \
+            -e SQLITE_BACKUP_DIR=/data/backups \
+            -e PAYMENT_VERIFICATION_MODE=DRY_RUN \
+            -e LICENSE_ISSUANCE_MODE=DRY_RUN \
+            -e TELEGRAM_BOT_SEND_ENABLED=false \
+            -e SCHEDULER_ENABLED=false \
+            -e ALLOW_PHASE0_PREVIEW_SESSION=false \
+            -e SESSION_SECRET="${EPHEMERAL_SECRET_2}" \
+            "${IMAGE_ID}" >/dev/null
+          unset EPHEMERAL_SECRET_2
+
+          READY_2=0
+          for _ in $(seq 1 25); do
+            if curl -fsS http://127.0.0.1:13002/api/v1/health >/tmp/p47_health2.json 2>/dev/null; then
+              READY_2=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "${READY_2}" -ne 1 ]; then
+            docker logs "${C2_NAME}" || true
+            exit 1
+          fi
+          echo "Container 2 Health: $(cat /tmp/p47_health2.json)"
+
+          C2_IMAGE_ID="$(docker inspect "${C2_NAME}" --format '{{.Image}}')"
+          C2_MOUNT_SRC="$(docker inspect "${C2_NAME}" --format '{{range .Mounts}}{{.Name}}:{{.Source}}:{{.Destination}}{{end}}')"
+          echo "Container 2 Image: ${C2_IMAGE_ID}"
+          echo "Container 2 Mount: ${C2_MOUNT_SRC}"
+          test "${C2_IMAGE_ID}" = "${IMAGE_ID}"
+          test "${C1_MOUNT_SRC}" = "${C2_MOUNT_SRC}"
+
+          echo "=== Step 6: Verify BOTH records, ownership/permissions, isolation, and PRAGMA integrity_check ==="
+          docker exec -e MARKER="${MARKER}" -e SYNTH_TG_ID="${SYNTH_TG_ID}" "${C2_NAME}" node --input-type=module -e '
+            import Database from "better-sqlite3";
+            import fs from "fs";
+
+            const marker = process.env.MARKER;
+            const tgId = process.env.SYNTH_TG_ID;
+            const expressPath = "/data/edge_license_center.sqlite";
+            const botPath = "/data/staging_bot_operational.sqlite";
+
+            const uid = process.getuid();
+            const gid = process.getgid();
+            if (uid === 0) throw new Error("Expected non-root node user");
+
+            const eStat = fs.statSync(expressPath);
+            const bStat = fs.statSync(botPath);
+            if (eStat.ino === bStat.ino) throw new Error("Database files share inode");
+            if (eStat.uid !== uid || bStat.uid !== uid) throw new Error("Database ownership mismatch vs node user");
+            if ((eStat.mode & 0o002) !== 0 || (bStat.mode & 0o002) !== 0) throw new Error("World-writable SQLite file");
+            fs.accessSync(expressPath, fs.constants.R_OK | fs.constants.W_OK);
+            fs.accessSync(botPath, fs.constants.R_OK | fs.constants.W_OK);
+
+            const edb = new Database(expressPath);
+            const eUser = edb.prepare("SELECT id, telegram_id, username, status FROM users WHERE telegram_id = ?").get(tgId);
+            const eAudit = edb.prepare("SELECT id, action, entity_id FROM audit_logs WHERE entity_id = ?").get(marker);
+            const eIntegrity = edb.pragma("integrity_check", { simple: true });
+            const eHasBotTable = edb.prepare("SELECT name FROM sqlite_master WHERE type = ? AND name = ?").get("table", "bot_known_chats");
+            edb.close();
+
+            if (!eUser || !eAudit) throw new Error("Express synthetic record lost after restart");
+            if (eIntegrity !== "ok") throw new Error("Express integrity_check failed: " + eIntegrity);
+            if (eHasBotTable) throw new Error("Bot table leaked into Express DB");
+
+            const bdb = new Database(botPath);
+            const bChat = bdb.prepare("SELECT chat_id, telegram_id FROM bot_known_chats WHERE chat_id = ?").get("chat_" + marker);
+            const bFlag = bdb.prepare("SELECT key, value_json FROM bot_operational_flags WHERE key = ?").get("p47_marker_" + marker);
+            const bIntegrity = bdb.pragma("integrity_check", { simple: true });
+            const bHasUsersTable = bdb.prepare("SELECT name FROM sqlite_master WHERE type = ? AND name = ?").get("table", "users");
+            bdb.close();
+
+            if (!bChat || !bFlag) throw new Error("Bot Operational synthetic record lost after restart");
+            if (bIntegrity !== "ok") throw new Error("Bot Operational integrity_check failed: " + bIntegrity);
+            if (bHasUsersTable) throw new Error("Express users table leaked into Bot Operational DB");
+
+            console.log("AFTER_RESTART_EVIDENCE:", JSON.stringify({
+              uid,
+              gid,
+              express: { path: expressPath, ino: eStat.ino, modeOctal: (eStat.mode & 0o777).toString(8), eUser, eAudit, integrity_check: eIntegrity },
+              botOperational: { path: botPath, ino: bStat.ino, modeOctal: (bStat.mode & 0o777).toString(8), bChat, bFlag, integrity_check: bIntegrity }
+            }));
+          '
+
+          echo "=== Step 7: Explicit volume & container cleanup verification ==="
+          docker rm -f "${C2_NAME}" >/dev/null
+          docker volume rm "${VOLUME_NAME}" >/dev/null
+          if docker volume ls --format '{{.Name}}' | grep -Fxq "${VOLUME_NAME}"; then
+            echo "ERROR: Test volume still exists after removal"
+            exit 1
+          fi
+          echo "CLEANUP_CONFIRMED: Containers ${C1_NAME}, ${C2_NAME} and volume ${VOLUME_NAME} removed."
