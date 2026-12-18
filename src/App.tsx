@@ -550,6 +550,8 @@ export default function App({ runtimeOverride }: AppProps) {
           route={activeSecondary}
           locale={locale}
           session={session}
+          runtime={runtime}
+          isOffline={isOffline}
           themeMode={themeMode}
           config={publicConfig}
           orders={orders}
@@ -562,6 +564,7 @@ export default function App({ runtimeOverride }: AppProps) {
           onThemeChange={handleThemeChange}
           onAcknowledgeNotification={handleAcknowledgeOne}
           onAcknowledgeAllNotifications={handleAcknowledgeAll}
+          onRecheckChannelMembership={handleVerifyMembership}
           onRefreshData={handleRefreshAuthenticated}
           onSelectTab={selectTab}
           onPushRoute={pushRoute}

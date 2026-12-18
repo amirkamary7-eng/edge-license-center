@@ -121,13 +121,27 @@ async function requestJson<T>(
   const res = await fetch(path, { ...init, headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const message =
-      (data as { message?: string; error?: string }).message ??
-      (data as { error?: string }).error ??
-      `HTTP_${res.status}`;
-    const err = new Error(message) as Error & { status?: number; code?: string };
+    const payload = data as {
+      message?: string;
+      error?: string;
+      reason?: string;
+      channel?: string;
+    };
+    const message = payload.message ?? payload.error ?? `HTTP_${res.status}`;
+    const err = new Error(message) as Error & {
+      status?: number;
+      code?: string;
+      reason?: string;
+      channel?: string;
+    };
     err.status = res.status;
-    err.code = (data as { error?: string }).error;
+    err.code = payload.error;
+    if (typeof payload.reason === 'string') {
+      err.reason = payload.reason;
+    }
+    if (typeof payload.channel === 'string') {
+      err.channel = payload.channel;
+    }
     throw err;
   }
   return data as T;

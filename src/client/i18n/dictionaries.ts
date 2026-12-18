@@ -329,6 +329,47 @@ export interface ShellDictionary {
     ownerUnauthorizedDescription: string;
     backToPrevious: string;
   };
+  trial: {
+    heroLabel: string;
+    heroTitle: string;
+    heroSubtitle: string;
+    tokenDetected: string;
+    channelRequirement: string;
+    policyNote: string;
+    missingStartParamHint: string;
+    activateCta: string;
+    activatingCta: string;
+    activatingHint: string;
+    successStatus: string;
+    recoveredStatus: string;
+    successTitle: string;
+    recoveredNotice: string;
+    activationIdLabel: string;
+    startsAtLabel: string;
+    expiresAtLabel: string;
+    deviceLabel: string;
+    receiptTitle: string;
+    receiptHint: string;
+    copyReceiptCta: string;
+    copiedReceiptFeedback: string;
+    viewPlansCta: string;
+    contactSupportCta: string;
+    retryCta: string;
+    recheckMembershipCta: string;
+    alreadyUsedTitle: string;
+    alreadyUsedDescription: string;
+    handoffInvalidTitle: string;
+    handoffInvalidDescription: string;
+    outsideTelegramTitle: string;
+    outsideTelegramDescription: string;
+    outsideTelegramAction: string;
+    channelRequiredTitle: string;
+    channelRequiredDescription: string;
+    authErrorTitle: string;
+    authErrorDescription: string;
+    serviceUnavailableTitle: string;
+    serviceUnavailableDescription: string;
+  };
 }
 
 export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
@@ -678,6 +719,59 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
         'این بخش تنها برای حساب‌هایی در دسترس است که نقش مدیریتی آن‌ها مستقیماً در سرور تأیید شده باشد.',
       backToPrevious: 'بازگشت به صفحه قبل',
     },
+    trial: {
+      heroLabel: 'دوره آزمایشی رایگان ۷۲ ساعته',
+      heroTitle: 'فعال‌سازی دوره آزمایشی EDGE',
+      heroSubtitle:
+        'دسترسی کامل ۷۲ ساعته برای یک دستگاه اندروید، تأییدشده با هویت تلگرام و رسید رمزنگاری RSA-2048.',
+      tokenDetected: 'توکن دست‌به‌دست اندروید آماده بررسی است',
+      channelRequirement: 'پیشنیاز عضویت: کانال رسمی @AMIR_BTC_2024',
+      policyNote:
+        'هر حساب تلگرام و هر دستگاه اندروید تنها یک‌بار امکان استفاده از دوره آزمایشی ۷۲ ساعته را دارد.',
+      missingStartParamHint:
+        'اگر این صفحه را مستقیم باز کرده‌اید، برای ارسال توکن دستگاه، دوره آزمایشی را از داخل اپلیکیشن اندروید EDGE اجرا کنید.',
+      activateCta: 'فعال‌سازی دوره آزمایشی رایگان',
+      activatingCta: 'در حال بررسی عضویت و فعال‌سازی...',
+      activatingHint:
+        'در حال دریافت تأییدیه عضویت کانال و ثبت رسید رمزنگاری روی سرویس Serverless...',
+      successStatus: 'دوره آزمایشی فعال شد',
+      recoveredStatus: 'دوره آزمایشی فعال بازیابی شد',
+      successTitle: 'دوره آزمایشی ۷۲ ساعته شما فعال است',
+      recoveredNotice:
+        'دوره آزمایشی فعال قبلی همین حساب و دستگاه بدون افزایش زمان باقی‌مانده بازیابی شد.',
+      activationIdLabel: 'شناسه فعال‌سازی',
+      startsAtLabel: 'شروع دوره',
+      expiresAtLabel: 'انقضای دوره',
+      deviceLabel: 'اثرانگشت دستگاه',
+      receiptTitle: 'رسید امضاشده RSA-2048',
+      receiptHint:
+        'این رسید منحصراً به دستگاه اندروید شما متصل است و در اپلیکیشن EDGE بررسی می‌شود.',
+      copyReceiptCta: 'کپی رسید فعال‌سازی',
+      copiedReceiptFeedback: 'رسید دوره آزمایشی کپی شد',
+      viewPlansCta: 'مشاهده پلن‌های PRO',
+      contactSupportCta: 'تماس با پشتیبانی',
+      retryCta: 'تلاش مجدد',
+      recheckMembershipCta: 'بررسی مجدد عضویت',
+      alreadyUsedTitle: 'دوره آزمایشی قبلاً استفاده شده است',
+      alreadyUsedDescription:
+        'برای این حساب تلگرام یا این دستگاه اندروید قبلاً دوره آزمایشی صادر شده یا به پایان رسیده است. برای ادامه استفاده، یکی از پلن‌های رسمی PRO را تهیه کنید.',
+      handoffInvalidTitle: 'لینک دست‌به‌دست اندروید معتبر نیست یا منقضی شده است',
+      handoffInvalidDescription:
+        'توکن یک‌بارمصرف دست‌به‌دست اپلیکیشن اندروید (دارای اعتبار ۵ دقیقه‌ای) منقضی شده، قبلاً مصرف شده یا ارسال نشده است. به اپلیکیشن اندروید EDGE برگردید و دوباره شروع دوره آزمایشی را بزنید.',
+      outsideTelegramTitle: 'اجرا فقط داخل مینی‌اپ تلگرام مجاز است',
+      outsideTelegramDescription:
+        'برای حفظ امنیت و جلوگیری از جعل هویت، فعال‌سازی دوره آزمایشی تنها با نشست معتبر تلگرام و پل Serverless در ربات @EDGE_LicenceBot انجام می‌شود.',
+      outsideTelegramAction: 'باز کردن در @EDGE_LicenceBot',
+      channelRequiredTitle: 'نیازمند عضویت در کانال @AMIR_BTC_2024',
+      channelRequiredDescription:
+        'برای دریافت تأییدیه تک‌مصرفی دوره آزمایشی، ابتدا عضو کانال رسمی @AMIR_BTC_2024 شوید و سپس دوباره بررسی کنید.',
+      authErrorTitle: 'احراز هویت تلگرام تأیید نشد',
+      authErrorDescription:
+        'اطلاعات نشست تلگرام معتبر یا تازه نیست. مینی‌اپ را ببندید و دوباره از ربات رسمی @EDGE_LicenceBot یا اپلیکیشن اندروید باز کنید.',
+      serviceUnavailableTitle: 'سرویس موقتاً در دسترس نیست',
+      serviceUnavailableDescription:
+        'برقراری ارتباط با سرور تأییدیه یا سرویس Serverless انجام نشد. اتصال اینترنت را بررسی کرده و چند لحظه بعد دوباره تلاش کنید.',
+    },
   },
   en: {
     brand: {
@@ -1024,6 +1118,59 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
       ownerUnauthorizedDescription:
         'This section requires server-verified owner or administrative privileges.',
       backToPrevious: 'Back to Previous Screen',
+    },
+    trial: {
+      heroLabel: '72-Hour Free Trial',
+      heroTitle: 'Activate Your EDGE Free Trial',
+      heroSubtitle:
+        'Full 72-hour evaluation for one Android device, verified via your Telegram identity and signed with an RSA-2048 receipt.',
+      tokenDetected: 'Android handoff token ready',
+      channelRequirement: 'Membership check: official channel @AMIR_BTC_2024',
+      policyNote:
+        'Each Telegram account and Android device is eligible for a single 72-hour Trial.',
+      missingStartParamHint:
+        'If you opened this screen directly, launch Free Trial from inside the EDGE Android app so your device handoff token is attached.',
+      activateCta: 'Activate 72-Hour Free Trial',
+      activatingCta: 'Verifying & activating Trial...',
+      activatingHint:
+        'Verifying @AMIR_BTC_2024 membership and issuing your signed Serverless Trial receipt...',
+      successStatus: 'Trial Activated',
+      recoveredStatus: 'Active Trial Restored',
+      successTitle: 'Your 72-Hour Trial Is Active',
+      recoveredNotice:
+        'Your existing active Trial for this account and device was restored with its original expiration unchanged.',
+      activationIdLabel: 'Activation ID',
+      startsAtLabel: 'Started At',
+      expiresAtLabel: 'Expires At',
+      deviceLabel: 'Device Fingerprint',
+      receiptTitle: 'Signed RSA-2048 Trial Receipt',
+      receiptHint:
+        'Cryptographically bound exclusively to this Android device for EDGE verification.',
+      copyReceiptCta: 'Copy Trial Receipt',
+      copiedReceiptFeedback: 'Trial receipt copied to clipboard',
+      viewPlansCta: 'View PRO Plans',
+      contactSupportCta: 'Contact Support',
+      retryCta: 'Try Again',
+      recheckMembershipCta: 'Re-check Membership',
+      alreadyUsedTitle: 'Trial Already Used',
+      alreadyUsedDescription:
+        'A 72-hour Trial has already been claimed or expired on this Telegram account or Android device. Choose an official PRO plan to continue.',
+      handoffInvalidTitle: 'Android Handoff Expired or Invalid',
+      handoffInvalidDescription:
+        'The one-time Android handoff link has expired (5-minute limit), was already used, or is missing. Return to the EDGE Android app and tap Start Free Trial again.',
+      outsideTelegramTitle: 'Open Inside Telegram Mini App',
+      outsideTelegramDescription:
+        'For cryptographic identity protection, Trial activation only works inside the official @EDGE_LicenceBot Telegram Mini App with Serverless enabled.',
+      outsideTelegramAction: 'Open in @EDGE_LicenceBot',
+      channelRequiredTitle: 'Channel Membership Required',
+      channelRequiredDescription:
+        'Join the official @AMIR_BTC_2024 channel first, then verify membership to obtain your single-use Trial attestation.',
+      authErrorTitle: 'Telegram Authentication Required',
+      authErrorDescription:
+        'Your signed Telegram Mini App session could not be verified or has expired. Reopen this Mini App from @EDGE_LicenceBot or the EDGE Android app.',
+      serviceUnavailableTitle: 'Service Temporarily Unavailable',
+      serviceUnavailableDescription:
+        'We could not complete the attestation or Serverless request right now. Check your connection and try again shortly.',
     },
   },
 };

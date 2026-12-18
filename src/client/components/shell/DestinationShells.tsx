@@ -1,6 +1,5 @@
 import {
   ChevronRight,
-  Clock,
   CreditCard,
   Globe,
   Headphones,
@@ -30,6 +29,7 @@ import {
 import type { PrimaryTab, SecondaryRoute } from '../../navigation/router';
 import {
   closeTelegramMiniApp,
+  detectTelegramRuntime,
   type TelegramRuntimeSnapshot,
 } from '../../telegram/webAppBridge';
 import type { ThemeMode } from '../../theme/theme';
@@ -38,6 +38,7 @@ import { NotificationsView } from '../NotificationsView';
 import { OrdersHistoryView } from '../OrdersHistoryView';
 import { SettingsView } from '../SettingsView';
 import { SupportCenterView } from '../SupportCenterView';
+import { TrialHandoffView } from '../TrialHandoffView';
 import {
   ActionButton,
   ConfirmDialog,
@@ -573,6 +574,8 @@ export function SecondaryRouteShellView({
   route,
   locale,
   session,
+  runtime,
+  isOffline = false,
   themeMode = 'dark',
   config = null,
   orders = [],
@@ -585,6 +588,7 @@ export function SecondaryRouteShellView({
   onThemeChange,
   onAcknowledgeNotification,
   onAcknowledgeAllNotifications,
+  onRecheckChannelMembership,
   onRefreshData,
   onSelectTab,
   onPushRoute,
@@ -593,6 +597,8 @@ export function SecondaryRouteShellView({
   route: SecondaryRoute;
   locale: AppLocale;
   session: AuthSessionResponse | null;
+  runtime?: TelegramRuntimeSnapshot;
+  isOffline?: boolean;
   themeMode?: ThemeMode;
   config?: PublicConfigResponse | null;
   orders?: OrderRecord[];
@@ -605,6 +611,7 @@ export function SecondaryRouteShellView({
   onThemeChange?: (next: ThemeMode) => void;
   onAcknowledgeNotification?: (id: number) => void;
   onAcknowledgeAllNotifications?: (ids: number[]) => void;
+  onRecheckChannelMembership?: () => Promise<void>;
   onRefreshData?: () => Promise<void>;
   onSelectTab?: (tab: PrimaryTab) => void;
   onPushRoute?: (route: SecondaryRoute) => void;
@@ -639,32 +646,19 @@ export function SecondaryRouteShellView({
   }
 
   if (route.id === 'trial_handoff') {
+    const resolvedRuntime = runtime ?? detectTelegramRuntime();
     return (
-      <SurfaceCard variant="accentTurquoise" className="space-y-4">
-        <StatusIndicator
-          tone="turquoise"
-          label={
-            route.token
-              ? t.secondaryShells.trialTokenDetected
-              : t.common.phasePreparedBadge
-          }
-        />
-        <div className="space-y-1.5">
-          <h2 className="text-lg font-semibold text-[var(--edge-text-primary)]">
-            {t.secondaryShells.trialTitle}
-          </h2>
-          <p className="text-sm text-[var(--edge-text-secondary)] leading-relaxed">
-            {t.secondaryShells.trialDescription}
-          </p>
-        </div>
-        <ActionButton
-          variant="secondary"
-          leadingIcon={<Clock className="w-4 h-4" />}
-          onClick={onGoBack}
-        >
-          {t.secondaryShells.backToPrevious}
-        </ActionButton>
-      </SurfaceCard>
+      <TrialHandoffView
+        locale={locale}
+        runtime={resolvedRuntime}
+        session={session}
+        handoffToken={route.token ?? resolvedRuntime.startParam ?? undefined}
+        isOffline={isOffline}
+        onRecheckChannelMembership={onRecheckChannelMembership}
+        onSelectTab={onSelectTab}
+        onPushRoute={onPushRoute}
+        onGoBack={onGoBack}
+      />
     );
   }
 
