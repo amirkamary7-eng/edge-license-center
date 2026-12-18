@@ -5,7 +5,7 @@
  * Strictly stateless: NO Cloudflare D1, R2, KV, or Durable Objects bindings exist.
  */
 
-export type GatewayEnvironment = 'development' | 'production' | 'test';
+export type GatewayEnvironment = 'development' | 'staging' | 'production' | 'test';
 
 export type TelegramConnectivityStatus = 'unverified' | 'verified';
 

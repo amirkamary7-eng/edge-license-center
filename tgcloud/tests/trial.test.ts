@@ -32,8 +32,9 @@ import {
   verifyMembershipAttestationEd25519,
   verifyTrialReceiptRsa2048,
 } from '../lib/trialCrypto.js';
+import { SCHEMA_FOREIGN_KEYS } from '../lib/schemaMetadata.js';
+import * as schemaModule from '../schema.js';
 import {
-  SCHEMA_FOREIGN_KEYS,
   auditLogs,
   devices,
   requestNonces,
@@ -48,6 +49,7 @@ import {
   foreignKey,
   integer,
   setActiveTestSdkRuntime,
+  sql,
   sqliteTable,
   text,
 } from '../testing/tgcloudSqliteRuntime.js';
@@ -392,7 +394,7 @@ describe('Phase 1.7.1 Step 1.1 — SQLite Foreign-Key Integrity & Rollback Verif
             values() {
               return failingBuilder;
             },
-            onConflictDoNothing() {
+            onConflictDoNothing(_opts?: unknown) {
               return failingBuilder;
             },
             returning() {
@@ -1474,8 +1476,8 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
             innerBuilder.values(vals);
             return this;
           },
-          onConflictDoNothing() {
-            innerBuilder.onConflictDoNothing();
+          onConflictDoNothing(opts?: unknown) {
+            innerBuilder.onConflictDoNothing(opts as { target?: any });
             return this;
           },
           returning() {
@@ -3083,6 +3085,483 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
       expect(missingPubRes.ok).toBe(false);
       expect(missingPubRes.code).toBe('SERVER_UNAVAILABLE');
       expect(missingPubRes.reason).toBe('EMPTY_ATTESTATION_PUBLIC_KEY_MAP');
+
+      ctxState.rawSqlite.close();
+    });
+  });
+
+  describe('Phase 1.8.5.1.41 — Schema Metadata Isolation & SQLite Conflict Compatibility', () => {
+    it('exports strictly 16 table() definitions and zero non-table metadata exports from tgcloud/schema.js', () => {
+      const exportKeys = Object.keys(schemaModule).sort();
+      expect(exportKeys).toHaveLength(16);
+      expect(exportKeys).toEqual(
+        [
+          'auditLogs',
+          'devices',
+          'requestNonces',
+          'stgBackupAuto',
+          'stgBackupChildren',
+          'stgBackupParents',
+          'stgP5Fences',
+          'stgP5Orders',
+          'stgP5Soas',
+          'stgP5Subs',
+          'stgP5Users',
+          'stgProbeCas',
+          'stgProbeControl',
+          'stgProbeEvents',
+          'trialActivations',
+          'users',
+        ].sort()
+      );
+
+      for (const key of exportKeys) {
+        const val = (schemaModule as Record<string, any>)[key];
+        expect(val).toBeTruthy();
+        expect(typeof val.__tableName).toBe('string');
+        expect(val.__columns).toBeTruthy();
+        expect(Array.isArray(val.__constraints)).toBe(true);
+      }
+
+      expect((schemaModule as Record<string, unknown>).SCHEMA_FOREIGN_KEYS).toBeUndefined();
+      expect((schemaModule as Record<string, unknown>).SYNTHETIC_SCHEMA_VERSION).toBeUndefined();
+      expect((schemaModule as Record<string, unknown>).SYNTHETIC_PROBE_TABLES).toBeUndefined();
+      expect((schemaModule as Record<string, unknown>).SYNTHETIC_PROBE_TABLE_NAMES).toBeUndefined();
+      expect((schemaModule as Record<string, unknown>).SYNTHETIC_BACKUP_TABLE_INVENTORY).toBeUndefined();
+      expect((schemaModule as Record<string, unknown>).SYNTHETIC_FOREIGN_KEYS).toBeUndefined();
+    });
+
+    it('preserves exact SQLite distinction between targeted onConflictDoNothing({ target }) and targetless ON CONFLICT DO NOTHING', async () => {
+      const ctxState = createFreshTestContext();
+      const nowIso = new Date(BASE_NOW_MS).toISOString();
+      const expiresIso = new Date((BASE_NOW_SEC + TRIAL_DURATION_SECONDS) * 1000).toISOString();
+
+      await ctxState.dbClient.insert(users).values([
+        {
+          telegramId: '910001',
+          username: 'u1',
+          firstName: 'U1',
+          status: 'active',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          telegramId: '910002',
+          username: 'u2',
+          firstName: 'U2',
+          status: 'active',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+      ]);
+
+      // Seed initial trial row for user 1 (userId = 1, telegramId = '910001', fp = 'fp_alpha')
+      const fpAlpha = 'a'.repeat(40);
+      const fpBeta = 'b'.repeat(40);
+      await ctxState.dbClient.insert(trialActivations).values({
+        activationId: 'act-alpha-1',
+        userId: 1,
+        telegramId: '910001',
+        deviceFingerprint: fpAlpha,
+        publicKeySpki: null,
+        status: 'active',
+        trialStartsAt: nowIso,
+        trialExpiresAt: expiresIso,
+        createdAt: nowIso,
+      });
+
+      // Targeted onConflictDoNothing({ target: trialActivations.userId }) ONLY catches user_id conflicts
+      const targetedSameUser = await ctxState.dbClient
+        .insert(trialActivations)
+        .values({
+          activationId: 'act-alpha-2',
+          userId: 1,
+          telegramId: '910999',
+          deviceFingerprint: fpBeta,
+          publicKeySpki: null,
+          status: 'active',
+          trialStartsAt: nowIso,
+          trialExpiresAt: expiresIso,
+          createdAt: nowIso,
+        })
+        .onConflictDoNothing({ target: trialActivations.userId })
+        .returning();
+      expect(targetedSameUser).toEqual([]);
+
+      // Targeted onConflictDoNothing({ target: trialActivations.userId }) does NOT catch device_fingerprint collision!
+      await expect(
+        ctxState.dbClient
+          .insert(trialActivations)
+          .values({
+            activationId: 'act-beta-1',
+            userId: 2,
+            telegramId: '910002',
+            deviceFingerprint: fpAlpha,
+            publicKeySpki: null,
+            status: 'active',
+            trialStartsAt: nowIso,
+            trialExpiresAt: expiresIso,
+            createdAt: nowIso,
+          })
+          .onConflictDoNothing({ target: trialActivations.userId })
+          .returning()
+      ).rejects.toThrow(/UNIQUE constraint failed: trial_activations\.device_fingerprint/);
+
+      // Rejects cross-table target mismatches cleanly
+      expect(() =>
+        ctxState.dbClient
+          .insert(devices)
+          .values({
+            userId: 1,
+            deviceFingerprint: fpAlpha,
+            publicKeySpki: null,
+            status: 'active',
+            createdAt: nowIso,
+            lastSeenAt: nowIso,
+          })
+          .onConflictDoNothing({ target: users.telegramId })
+      ).toThrow(/belongs to "users", not "devices"/);
+
+      ctxState.rawSqlite.close();
+    });
+
+    it('handles conflicts cleanly across users.telegram_id, devices.device_fingerprint, request_nonces(scope, nonce), and all 4 UNIQUE constraints on trial_activations', async () => {
+      const ctxState = createFreshTestContext();
+      const nowIso = new Date(BASE_NOW_MS).toISOString();
+      const expiresIso = new Date((BASE_NOW_SEC + TRIAL_DURATION_SECONDS) * 1000).toISOString();
+      const fp1 = '1'.repeat(40);
+      const fp2 = '2'.repeat(40);
+
+      // 1. users.telegram_id via onConflictDoNothing({ target: users.telegramId })
+      const userInsert1 = await ctxState.dbClient
+        .insert(users)
+        .values({
+          telegramId: '920001',
+          username: 'primary',
+          firstName: 'Primary',
+          status: 'active',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        })
+        .onConflictDoNothing({ target: users.telegramId })
+        .returning();
+      expect(userInsert1).toHaveLength(1);
+
+      const userInsertDup = await ctxState.dbClient
+        .insert(users)
+        .values({
+          telegramId: '920001',
+          username: 'duplicate',
+          firstName: 'Duplicate',
+          status: 'active',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        })
+        .onConflictDoNothing({ target: users.telegramId })
+        .returning();
+      expect(userInsertDup).toEqual([]);
+
+      const user2Insert = await ctxState.dbClient
+        .insert(users)
+        .values({
+          telegramId: '920002',
+          username: 'secondary',
+          firstName: 'Secondary',
+          status: 'active',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        })
+        .onConflictDoNothing({ target: users.telegramId })
+        .returning();
+      const user1Id = Number(userInsert1[0]!.id);
+      const user2Id = Number(user2Insert[0]!.id);
+
+      // 2. devices.device_fingerprint via onConflictDoNothing({ target: devices.deviceFingerprint })
+      const devInsert1 = await ctxState.dbClient
+        .insert(devices)
+        .values({
+          userId: user1Id,
+          deviceFingerprint: fp1,
+          publicKeySpki: null,
+          status: 'active',
+          createdAt: nowIso,
+          lastSeenAt: nowIso,
+        })
+        .onConflictDoNothing({ target: devices.deviceFingerprint })
+        .run();
+      expect((devInsert1 as { rowsAffected: number }).rowsAffected).toBe(1);
+
+      const devInsertDup = await ctxState.dbClient
+        .insert(devices)
+        .values({
+          userId: user2Id,
+          deviceFingerprint: fp1,
+          publicKeySpki: null,
+          status: 'active',
+          createdAt: nowIso,
+          lastSeenAt: nowIso,
+        })
+        .onConflictDoNothing({ target: devices.deviceFingerprint })
+        .run();
+      expect((devInsertDup as { rowsAffected: number }).rowsAffected).toBe(0);
+
+      // 3. request_nonces(scope, nonce) via parameterized raw SQL ON CONFLICT DO NOTHING RETURNING *
+      const nonceInsert1 = await ctxState.dbClient.all(
+        sql`INSERT INTO request_nonces (scope, nonce, actor_key, expires_at, created_at)
+            VALUES (${'trial_handoff'}, ${'nonce_abc_1'}, ${'920001'}, ${expiresIso}, ${nowIso})
+            ON CONFLICT DO NOTHING
+            RETURNING *`
+      );
+      expect(nonceInsert1).toHaveLength(1);
+
+      const nonceInsertDup = await ctxState.dbClient.all(
+        sql`INSERT INTO request_nonces (scope, nonce, actor_key, expires_at, created_at)
+            VALUES (${'trial_handoff'}, ${'nonce_abc_1'}, ${'920002'}, ${expiresIso}, ${nowIso})
+            ON CONFLICT DO NOTHING
+            RETURNING *`
+      );
+      expect(nonceInsertDup).toEqual([]);
+
+      // Same nonce under different scope succeeds
+      const nonceDiffScope = await ctxState.dbClient.all(
+        sql`INSERT INTO request_nonces (scope, nonce, actor_key, expires_at, created_at)
+            VALUES (${'trial_membership_attestation'}, ${'nonce_abc_1'}, ${'920001'}, ${expiresIso}, ${nowIso})
+            ON CONFLICT DO NOTHING
+            RETURNING *`
+      );
+      expect(nonceDiffScope).toHaveLength(1);
+
+      // 4-7. trial_activations: baseline row then conflict on EVERY ONE of the 4 UNIQUE constraints
+      const insertTrialRaw = (opts: {
+        activationId: string;
+        userId: number;
+        telegramId: string;
+        deviceFingerprint: string;
+      }) =>
+        ctxState.dbClient.all(
+          sql`INSERT INTO trial_activations (
+                activation_id,
+                user_id,
+                telegram_id,
+                device_fingerprint,
+                public_key_spki,
+                status,
+                trial_starts_at,
+                trial_expires_at,
+                created_at
+              ) VALUES (
+                ${opts.activationId},
+                ${opts.userId},
+                ${opts.telegramId},
+                ${opts.deviceFingerprint},
+                ${null},
+                ${'active'},
+                ${nowIso},
+                ${expiresIso},
+                ${nowIso}
+              )
+              ON CONFLICT DO NOTHING
+              RETURNING *`
+        );
+
+      const initialTrial = await insertTrialRaw({
+        activationId: 'act-unique-1',
+        userId: user1Id,
+        telegramId: '920001',
+        deviceFingerprint: fp1,
+      });
+      expect(initialTrial).toHaveLength(1);
+      expect((initialTrial[0] as Record<string, unknown>).activation_id).toBe('act-unique-1');
+
+      // 4a. Conflict on trial_activations.user_id
+      const dupUserId = await insertTrialRaw({
+        activationId: 'act-unique-dup-user',
+        userId: user1Id,
+        telegramId: '920999',
+        deviceFingerprint: fp2,
+      });
+      expect(dupUserId).toEqual([]);
+
+      // 4b. Conflict on trial_activations.telegram_id
+      const dupTelegramId = await insertTrialRaw({
+        activationId: 'act-unique-dup-tg',
+        userId: user2Id,
+        telegramId: '920001',
+        deviceFingerprint: fp2,
+      });
+      expect(dupTelegramId).toEqual([]);
+
+      // 4c. Conflict on trial_activations.device_fingerprint
+      const dupDeviceFp = await insertTrialRaw({
+        activationId: 'act-unique-dup-fp',
+        userId: user2Id,
+        telegramId: '920002',
+        deviceFingerprint: fp1,
+      });
+      expect(dupDeviceFp).toEqual([]);
+
+      // 4d. Conflict on trial_activations.activation_id
+      const dupActivationId = await insertTrialRaw({
+        activationId: 'act-unique-1',
+        userId: user2Id,
+        telegramId: '920002',
+        deviceFingerprint: fp2,
+      });
+      expect(dupActivationId).toEqual([]);
+
+      ctxState.rawSqlite.close();
+    });
+
+    it('preserves Case 3A recovery without extending expiry and Case 3B rejection on trial_activations race without orphan users', async () => {
+      const ctxState = createFreshTestContext();
+      const devA = await generateAndroidDeviceFp160();
+
+      // Part A — Case 3A: Pre-seeded committed trial_activations row (simulating crash before devices insert),
+      // retried 60s later by same Telegram user + same device -> recovers original activationId & trialExpiresAt.
+      const origStartSec = BASE_NOW_SEC - 600;
+      const origExpSec = origStartSec + TRIAL_DURATION_SECONDS;
+      const origStartIso = new Date(origStartSec * 1000).toISOString();
+      const origExpIso = new Date(origExpSec * 1000).toISOString();
+      const origActivationId = '11111111-2222-4333-8444-555555555555';
+
+      await ctxState.dbClient.insert(users).values({
+        telegramId: '930001',
+        username: 'case3a',
+        firstName: 'Case3A',
+        status: 'active',
+        createdAt: origStartIso,
+        updatedAt: origStartIso,
+      });
+      const seededUser = await ctxState.dbClient
+        .select()
+        .from(users)
+        .where(eq(users.telegramId, '930001'))
+        .get();
+      await ctxState.dbClient.all(
+        sql`INSERT INTO trial_activations (
+              activation_id,
+              user_id,
+              telegram_id,
+              device_fingerprint,
+              public_key_spki,
+              status,
+              trial_starts_at,
+              trial_expires_at,
+              created_at
+            ) VALUES (
+              ${origActivationId},
+              ${seededUser!.id},
+              ${'930001'},
+              ${devA.fp160Hex},
+              ${null},
+              ${'active'},
+              ${origStartIso},
+              ${origExpIso},
+              ${origStartIso}
+            )
+            ON CONFLICT DO NOTHING
+            RETURNING *`
+      );
+
+      const tok3a = await issueCompactHandoffToken({
+        kid: 0,
+        exp: BASE_NOW_SEC + 300,
+        fp160Hex: devA.fp160Hex,
+        secretKey: TEST_HANDOFF_SECRET_V0,
+      });
+      const att3a = await issueValidTestAttestation(930001);
+      const res3a = await activateTrial(
+        { membershipAttestation: att3a.attestationToken },
+        {
+          initData: {
+            user: { id: 930001, username: 'case3a', first_name: 'Case3A' },
+            auth_date: BASE_NOW_SEC,
+            start_param: tok3a.token,
+          },
+        }
+      );
+
+      expect(res3a.ok).toBe(true);
+      expect(res3a.code).toBe('TRIAL_ACTIVATED');
+      expect(res3a.recovered).toBe(true);
+      expect(res3a.activationId).toBe(origActivationId);
+      expect(res3a.trialStartsAt).toBe(origStartIso);
+      expect(res3a.trialExpiresAt).toBe(origExpIso);
+
+      // Device row was repaired during Case 3A recovery
+      const repairedDevices = await ctxState.dbClient
+        .select()
+        .from(devices)
+        .where(eq(devices.deviceFingerprint, devA.fp160Hex))
+        .all();
+      expect(repairedDevices).toHaveLength(1);
+
+      // Part B — Case 3B when trial_activations insert loses a race after `users` row creation:
+      // Hide pre-check only ONCE so `users` row is created for user 930002, then raw SQL `ON CONFLICT DO NOTHING`
+      // on `trial_activations` rejects without throwing, returning TRIAL_ALREADY_USED and deleting the orphan user.
+      let bypassedPrecheckOnce = false;
+      const raceDbProxy = {
+        ...ctxState.dbClient,
+        select() {
+          const innerSelect = ctxState.dbClient.select();
+          return {
+            ...innerSelect,
+            from(tbl: typeof trialActivations) {
+              const fromBuilder = innerSelect.from(tbl);
+              if (tbl.__tableName !== 'trial_activations' || bypassedPrecheckOnce) {
+                return fromBuilder;
+              }
+              return {
+                ...fromBuilder,
+                where(cond: any) {
+                  const whereBuilder = fromBuilder.where(cond);
+                  return {
+                    ...whereBuilder,
+                    async get() {
+                      if (!bypassedPrecheckOnce) {
+                        bypassedPrecheckOnce = true;
+                        return null;
+                      }
+                      return whereBuilder.get();
+                    },
+                  };
+                },
+              };
+            },
+          };
+        },
+      };
+      setActiveTestSdkRuntime({ db: raceDbProxy, kv: ctxState.kvStore });
+
+      const tok3b = await issueCompactHandoffToken({
+        kid: 0,
+        exp: BASE_NOW_SEC + 300,
+        fp160Hex: devA.fp160Hex,
+        secretKey: TEST_HANDOFF_SECRET_V0,
+      });
+      const att3b = await issueValidTestAttestation(930002);
+      const res3b = await activateTrial(
+        { membershipAttestation: att3b.attestationToken },
+        {
+          initData: {
+            user: { id: 930002, username: 'case3b', first_name: 'Case3B' },
+            auth_date: BASE_NOW_SEC,
+            start_param: tok3b.token,
+          },
+        }
+      );
+
+      expect(res3b.ok).toBe(false);
+      expect(res3b.code).toBe('TRIAL_ALREADY_USED');
+      expect(bypassedPrecheckOnce).toBe(true);
+
+      // Zero orphan user row remains for rejected user 930002
+      const orphanUser = await ctxState.dbClient
+        .select()
+        .from(users)
+        .where(eq(users.telegramId, '930002'))
+        .get();
+      expect(orphanUser).toBeNull();
 
       ctxState.rawSqlite.close();
     });

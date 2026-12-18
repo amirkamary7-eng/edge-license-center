@@ -52,6 +52,25 @@ TELEGRAM_CONNECTIVITY_STATUS = "unverified"
 COMMERCIAL_OPERATIONS_ENABLED = "false"
 ALLOW_INSECURE_LOCAL_HTTP = "true"
 
+# Isolated Staging Environment (Independent Worker; HTTPS-only; zero storage bindings)
+[env.staging]
+name = "edge-license-gateway-staging"
+workers_dev = true
+
+[env.staging.vars]
+SERVICE_NAME = "edge-license-gateway-staging"
+SERVICE_VERSION = "1.7.0"
+GATEWAY_PHASE = "1.7.0"
+ENVIRONMENT = "staging"
+ALLOWED_ORIGINS = "https://staging.edge-license.example.com"
+MAX_PAYLOAD_BYTES = "8192"
+MAX_TIMESTAMP_SKEW_SECONDS = "60"
+RATE_LIMIT_MAX_REQUESTS = "60"
+RATE_LIMIT_WINDOW_SECONDS = "60"
+TELEGRAM_CONNECTIVITY_STATUS = "unverified"
+COMMERCIAL_OPERATIONS_ENABLED = "false"
+ALLOW_INSECURE_LOCAL_HTTP = "false"
+
 # Isolated Production Environment (Commercial traffic remains disabled in Phase 1.7.0)
 [env.production]
 name = "edge-license-gateway"

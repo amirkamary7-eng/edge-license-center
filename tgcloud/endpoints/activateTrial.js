@@ -28,7 +28,7 @@
  */
 
 import { db as defaultSdkDb, kv as defaultSdkKv } from 'sdk';
-import { and, eq, or } from 'sdk/db';
+import { and, eq, or, sql } from 'sdk/db';
 import {
   ATTESTATION_REQUIRED_CHANNEL,
   TRIAL_DURATION_SECONDS,
@@ -499,17 +499,12 @@ export default async function activateTrial(input = {}, ctx = {}) {
   //    NOTE: Consumed attestation JTIs are NEVER deleted by compensating cleanup on post-JTI failures,
   //    ensuring failed requests require a fresh backend-issued attestation and can never replay a spent JTI.
   const attestationNonceExpiresIso = new Date((attestationExpSec + 3600) * 1000).toISOString();
-  const consumedAttestations = await dbClient
-    .insert(requestNonces)
-    .values({
-      scope: TRIAL_ATTESTATION_NONCE_SCOPE,
-      nonce: attestationJti,
-      actorKey: telegramId,
-      expiresAt: attestationNonceExpiresIso,
-      createdAt: nowIso,
-    })
-    .onConflictDoNothing()
-    .returning();
+  const consumedAttestations = await dbClient.all(
+    sql`INSERT INTO request_nonces (scope, nonce, actor_key, expires_at, created_at)
+        VALUES (${TRIAL_ATTESTATION_NONCE_SCOPE}, ${attestationJti}, ${telegramId}, ${attestationNonceExpiresIso}, ${nowIso})
+        ON CONFLICT DO NOTHING
+        RETURNING *`
+  );
 
   if (!Array.isArray(consumedAttestations) || consumedAttestations.length === 0) {
     return {
@@ -523,17 +518,12 @@ export default async function activateTrial(input = {}, ctx = {}) {
 
   // 7. Durable Handoff Nonce Consumption (`request_nonces` single-statement atomic insert)
   const nonceExpiresIso = new Date((tokenExpSec + 3600) * 1000).toISOString();
-  const consumedNonces = await dbClient
-    .insert(requestNonces)
-    .values({
-      scope: TRIAL_HANDOFF_NONCE_SCOPE,
-      nonce: attemptIdHex,
-      actorKey: `${telegramId}:${fp160Hex}`,
-      expiresAt: nonceExpiresIso,
-      createdAt: nowIso,
-    })
-    .onConflictDoNothing()
-    .returning();
+  const consumedNonces = await dbClient.all(
+    sql`INSERT INTO request_nonces (scope, nonce, actor_key, expires_at, created_at)
+        VALUES (${TRIAL_HANDOFF_NONCE_SCOPE}, ${attemptIdHex}, ${`${telegramId}:${fp160Hex}`}, ${nonceExpiresIso}, ${nowIso})
+        ON CONFLICT DO NOTHING
+        RETURNING *`
+  );
 
   if (!Array.isArray(consumedNonces) || consumedNonces.length === 0) {
     return {
@@ -579,7 +569,7 @@ export default async function activateTrial(input = {}, ctx = {}) {
         createdAt: nowIso,
         updatedAt: nowIso,
       })
-      .onConflictDoNothing()
+      .onConflictDoNothing({ target: users.telegramId })
       .returning();
 
     if (Array.isArray(insertedUsers) && insertedUsers.length === 1) {
@@ -659,32 +649,52 @@ export default async function activateTrial(input = {}, ctx = {}) {
     };
   }
 
-  const insertedTrials = await dbClient
-    .insert(trialActivations)
-    .values({
-      activationId,
-      userId: user.id,
-      telegramId,
-      deviceFingerprint: fp160Hex,
-      publicKeySpki: null,
-      status: 'active',
-      trialStartsAt: trialStartsAtIso,
-      trialExpiresAt: trialExpiresAtIso,
-      createdAt: trialStartsAtIso,
-    })
-    .onConflictDoNothing()
-    .returning();
+  const insertedTrials = await dbClient.all(
+    sql`INSERT INTO trial_activations (
+          activation_id,
+          user_id,
+          telegram_id,
+          device_fingerprint,
+          public_key_spki,
+          status,
+          trial_starts_at,
+          trial_expires_at,
+          created_at
+        ) VALUES (
+          ${activationId},
+          ${user.id},
+          ${telegramId},
+          ${fp160Hex},
+          ${null},
+          ${'active'},
+          ${trialStartsAtIso},
+          ${trialExpiresAtIso},
+          ${trialStartsAtIso}
+        )
+        ON CONFLICT DO NOTHING
+        RETURNING *`
+  );
 
   // Branch A: First-time Trial activation committed in `trial_activations`
   if (Array.isArray(insertedTrials) && insertedTrials.length === 1) {
-    const created = insertedTrials[0];
+    const rawCreated = insertedTrials[0];
+    const created = {
+      activationId: String(rawCreated.activationId ?? rawCreated.activation_id ?? activationId),
+      trialStartsAt: String(
+        rawCreated.trialStartsAt ?? rawCreated.trial_starts_at ?? trialStartsAtIso
+      ),
+      trialExpiresAt: String(
+        rawCreated.trialExpiresAt ?? rawCreated.trial_expires_at ?? trialExpiresAtIso
+      ),
+    };
 
     try {
       // Register or update device binding in `devices`.
       // Even if the V8 isolate crashes immediately BEFORE or AFTER this `insert(devices)` statement,
       // the authoritative `trial_activations` row is already committed with immutable `trial_starts_at`
       // and `trial_expires_at`, so the user's next retry enters Case 3A below, repairs the `devices` row
-      // via `onConflictDoNothing()`, and recovers the exact same receipt without extending expiry.
+      // via `onConflictDoNothing({ target: devices.deviceFingerprint })`, and recovers the exact same
+      // receipt without extending expiry.
       await dbClient
         .insert(devices)
         .values({
@@ -695,7 +705,7 @@ export default async function activateTrial(input = {}, ctx = {}) {
           createdAt: nowIso,
           lastSeenAt: nowIso,
         })
-        .onConflictDoNothing()
+        .onConflictDoNothing({ target: devices.deviceFingerprint })
         .run();
 
       await safeRecordAudit(dbClient, {
@@ -803,7 +813,7 @@ export default async function activateTrial(input = {}, ctx = {}) {
           createdAt: nowIso,
           lastSeenAt: nowIso,
         })
-        .onConflictDoNothing()
+        .onConflictDoNothing({ target: devices.deviceFingerprint })
         .run();
 
       // Re-issue deterministic receipt using ORIGINAL timestamps & ORIGINAL activationId.

@@ -150,21 +150,32 @@ export async function runProbeP5(input = {}, deps = {}) {
   }
 
   if (action === 'race_admin_lock') {
-    const inserted = await db
-      .insert(stgP5Fences)
-      .values({
-        id: `${runId}:race_lock_sub`,
-        runId,
-        fenceKind: 'lock',
-        entityType: 'subscription',
-        entityId: raceSubId,
-        lockHolder: 'admin_race',
-        state: 'active',
-        expiresAtSec: clock.sec + 300,
-        createdAt: clock.iso,
-      })
-      .onConflictDoNothing()
-      .returning();
+    const lockId = `${runId}:race_lock_sub`;
+    const inserted = await db.all(
+      sql`INSERT INTO stg_p5_fences (
+            id,
+            run_id,
+            fence_kind,
+            entity_type,
+            entity_id,
+            lock_holder,
+            state,
+            expires_at_sec,
+            created_at
+          ) VALUES (
+            ${lockId},
+            ${runId},
+            ${'lock'},
+            ${'subscription'},
+            ${raceSubId},
+            ${'admin_race'},
+            ${'active'},
+            ${clock.sec + 300},
+            ${clock.iso}
+          )
+          ON CONFLICT DO NOTHING
+          RETURNING *`
+    );
     return {
       ok: true,
       probe: 'P5',

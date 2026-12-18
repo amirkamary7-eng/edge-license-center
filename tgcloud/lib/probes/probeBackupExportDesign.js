@@ -34,8 +34,8 @@ import {
   stgBackupChildren,
   stgBackupAuto,
   stgProbeControl,
-  SYNTHETIC_BACKUP_TABLE_INVENTORY,
 } from '../../schema.js';
+import { SYNTHETIC_BACKUP_TABLE_INVENTORY } from '../schemaMetadata.js';
 import {
   PROBE_SUITE_VERSION,
   assertSyntheticRunId,
@@ -80,6 +80,12 @@ const TABLE_MAP = Object.freeze({
   stg_backup_parents: stgBackupParents,
   stg_backup_children: stgBackupChildren,
   stg_backup_auto: stgBackupAuto,
+});
+
+const BACKUP_PK_TARGET_MAP = Object.freeze({
+  stg_backup_parents: stgBackupParents.id,
+  stg_backup_children: stgBackupChildren.id,
+  stg_backup_auto: stgBackupAuto.seqId,
 });
 
 function kvKeyPrefix(runId) {
@@ -1097,14 +1103,19 @@ export async function runProbeBackup(payload = {}, deps = {}) {
       });
 
       const targetTable = TABLE_MAP[entry.tableName];
-      if (!targetTable) {
+      const conflictTarget = BACKUP_PK_TARGET_MAP[entry.tableName];
+      if (!targetTable || !conflictTarget) {
         throw new Error(`UNKNOWN_BACKUP_TABLE:${entry.tableName}`);
       }
       if (rows.length > 0) {
         // Idempotent chunk insert: if a previous invocation crashed after inserting rows
         // and before persisting the updated checkpoint, replaying this chunk succeeds without
         // UNIQUE/PK collision and without losing rows.
-        await db.insert(targetTable).values(rows).onConflictDoNothing();
+        await db
+          .insert(targetTable)
+          .values(rows)
+          .onConflictDoNothing({ target: conflictTarget })
+          .run();
       }
       restoredRowsThisStep += rows.length;
       restoredChunksThisStep += 1;

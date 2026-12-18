@@ -23,6 +23,7 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=3000
 ENV SQLITE_DB_PATH=/data/edge_license_center.sqlite
+ENV BOT_OPERATIONAL_DB_PATH=/data/staging_bot_operational.sqlite
 ENV SQLITE_BACKUP_DIR=/data/backups
 ENV PAYMENT_VERIFICATION_MODE=DRY_RUN
 ENV LICENSE_ISSUANCE_MODE=DRY_RUN

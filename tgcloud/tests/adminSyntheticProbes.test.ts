@@ -9,6 +9,8 @@ import {
   SYNTHETIC_FOREIGN_KEYS,
   SYNTHETIC_PROBE_TABLES,
   SYNTHETIC_PROBE_TABLE_NAMES,
+} from '../lib/schemaMetadata.js';
+import {
   auditLogs,
   devices,
   requestNonces,

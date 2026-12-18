@@ -62,3 +62,13 @@ The Phase 0 audit above is preserved for historical transparency. As of Phase 1.
 | Legacy Express Bot V1 Webhook | `POST /api/v1/bot/webhook` | **DECOMMISSIONED (410 Gone) / FILES REMOVED** | Returns `410 Gone` in Express; legacy `commands.ts` & `webhookHandler.ts` physically removed (Git history only) |
 | Obsolete Path B-1 D1 Worker | `cloudflare-worker/` (removed) | **REMOVED** | Physically deleted along with D1 migrations, `tests/pathB1.staging.test.ts`, and `docs/PATH_B1_ARCHITECTURE_AND_STAGING.md` (Git history only) |
 
+---
+
+## 6. Isolated Staging Environment Requirements (Phase 1.8.5.1.44)
+
+- **Dual Independent SQLite Databases:** Staging runs two distinct SQLite databases (`SQLITE_DB_PATH` and `BOT_OPERATIONAL_DB_PATH`), both persisted under `/data` in Docker (`/data/edge_license_center.sqlite` and `/data/staging_bot_operational.sqlite`) and independently backed up via `npm run db:backup` and `deploy/backup-to-r2.sh`.
+- **Independent Staging Worker:** `cloudflare-gateway/wrangler.toml` defines `[env.staging]` (`edge-license-gateway-staging`) with `ENVIRONMENT = "staging"`, `ALLOW_INSECURE_LOCAL_HTTP = "false"`, HTTPS-only CORS, and zero D1/R2/KV/DO bindings.
+- **Independent Telegram Serverless Project & Bot:** Staging requires a dedicated Staging Telegram bot (`deploy/setup-staging-bot.sh` verifies `getMe` ID and username and blocks `@EDGE_LicenceBot`), plus an isolated `.tgcloud/` workspace and `TGCLOUD_TOKEN`.
+- **Zero Production Key/Credential Sharing:** No Production tokens, secrets, or cryptographic keys may be used in Staging.
+- **Readiness Boundary:** Completing local isolation hardening does **not** mark any environment ready or approved for live Deployment.
+

@@ -67,3 +67,13 @@
 3. **Obsolete Path B-1 Cloudflare D1 Worker (`cloudflare-worker/`):**
    - Superseded by `tgcloud/` (canonical SQLite) + `cloudflare-gateway/` (stateless Android gateway).
    - Physically removed in Phase 1.8.4.3.4 (along with `tests/pathB1.staging.test.ts` and `docs/PATH_B1_ARCHITECTURE_AND_STAGING.md`). Git history remains the sole historical archive.
+
+---
+
+## 4. Isolated Staging Boundaries (Phase 1.8.5.1.44)
+
+- Staging operates with **two distinct Express SQLite files** (`SQLITE_DB_PATH` and `BOT_OPERATIONAL_DB_PATH`, both under `/data` in Docker) backed up independently with `.sha256` + `PRAGMA integrity_check`.
+- Staging uses an **independent Cloudflare Worker** (`edge-license-gateway-staging` via `[env.staging]` in `cloudflare-gateway/wrangler.toml`) enforcing HTTPS-only transport and strict CORS.
+- Staging Telegram Serverless (`tgcloud/`) requires a **dedicated Staging bot project and independent `TGCLOUD_TOKEN`**, enforced on the Bot API side by `deploy/setup-staging-bot.sh` (`getMe` username/ID guard).
+- **Zero Production credentials or signing keys** may ever be shared with Staging, and local isolation hardening does **not** constitute Deployment readiness.
+

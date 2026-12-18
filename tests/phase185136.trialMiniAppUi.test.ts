@@ -44,8 +44,8 @@ import {
   issueCompactHandoffToken,
   verifyTrialReceiptRsa2048,
 } from '../tgcloud/lib/trialCrypto.js';
+import { SCHEMA_FOREIGN_KEYS } from '../tgcloud/lib/schemaMetadata.js';
 import {
-  SCHEMA_FOREIGN_KEYS,
   auditLogs as tgAuditLogs,
   devices as tgDevices,
   requestNonces as tgRequestNonces,

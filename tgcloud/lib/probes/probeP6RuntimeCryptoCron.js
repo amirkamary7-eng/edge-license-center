@@ -236,24 +236,38 @@ export async function runProbeP6(payload = {}, deps = {}) {
   if (action === 'p6d_arm_cron') {
     await kv.set(P6D_ACTIVE_RUN_KV_KEY, runId);
     const outboxId = `${runId}:${P6_OUTBOX_KIND}:cron_item_1`;
-    await db
-      .insert(stgProbeControl)
-      .values({
-        id: outboxId,
-        runId,
-        kind: P6_OUTBOX_KIND,
-        itemKey: 'cron_item_1',
-        status: 'pending',
-        leaseOwner: null,
-        leaseExpiresAtSec: 0,
-        attemptCount: 0,
-        usesRemaining: 0,
-        maxUses: 0,
-        payloadJson: JSON.stringify({ synthetic: true, reason: 'p6d_cron_sweep' }),
-        createdAt: clock.iso,
-        updatedAt: clock.iso,
-      })
-      .onConflictDoNothing();
+    await db.run(
+      sql`INSERT INTO stg_probe_control (
+            id,
+            run_id,
+            kind,
+            item_key,
+            status,
+            lease_owner,
+            lease_expires_at_sec,
+            attempt_count,
+            uses_remaining,
+            max_uses,
+            payload_json,
+            created_at,
+            updated_at
+          ) VALUES (
+            ${outboxId},
+            ${runId},
+            ${P6_OUTBOX_KIND},
+            ${'cron_item_1'},
+            ${'pending'},
+            ${null},
+            ${0},
+            ${0},
+            ${0},
+            ${0},
+            ${JSON.stringify({ synthetic: true, reason: 'p6d_cron_sweep' })},
+            ${clock.iso},
+            ${clock.iso}
+          )
+          ON CONFLICT DO NOTHING`
+    );
     return {
       probe: 'P6D',
       suiteVersion: PROBE_SUITE_VERSION,

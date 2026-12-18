@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import path from 'path';
 import { z } from 'zod';
 import { validateSessionSecret } from '../security/sessionToken';
 
@@ -71,6 +72,16 @@ export function loadEnv(overrides?: Partial<Record<keyof NodeJS.ProcessEnv, stri
     parsed.SESSION_SECRET = validateSessionSecret(parsed.SESSION_SECRET, parsed.TELEGRAM_BOT_TOKEN);
   } else {
     parsed.SESSION_SECRET = '';
+  }
+
+  if (
+    parsed.SQLITE_DB_PATH !== ':memory:' &&
+    parsed.BOT_OPERATIONAL_DB_PATH !== ':memory:' &&
+    path.resolve(parsed.SQLITE_DB_PATH) === path.resolve(parsed.BOT_OPERATIONAL_DB_PATH)
+  ) {
+    throw new Error(
+      'DB_PATH_COLLISION: BOT_OPERATIONAL_DB_PATH must be distinct from SQLITE_DB_PATH.'
+    );
   }
 
   return parsed;

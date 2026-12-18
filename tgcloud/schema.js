@@ -7,9 +7,9 @@
  *   `.references()` or `foreignKey()` is called in `schema.js`.
  * - Single-column uniqueness is declared via `.unique()` on each column to avoid
  *   duplicate SQLite B-tree indexes; composite uniqueness uses `unique(...).on(...)`.
- * - Intended foreign-key relationships are explicitly exported in `SCHEMA_FOREIGN_KEYS`
- *   so the local SQLite verification runtime (`PRAGMA foreign_keys = ON`) enforces
- *   strict database-level referential integrity alongside application-level cleanup.
+ * - Intended foreign-key relationships are exported in `tgcloud/lib/schemaMetadata.js`
+ *   (`SCHEMA_FOREIGN_KEYS`) so the local SQLite verification runtime (`PRAGMA foreign_keys = ON`)
+ *   enforces strict database-level referential integrity alongside application-level cleanup.
  */
 
 import { table, integer, text, unique, uniqueIndex, index, sql } from 'sdk/db';
@@ -112,29 +112,6 @@ export const auditLogs = table(
     actorIdx: index('audit_logs_actor_idx').on(t.actorType, t.actorId),
   })
 );
-
-/**
- * Declarative Foreign-Key Manifest enforced under `PRAGMA foreign_keys = ON`
- * in the local SQLite verification runtime (`tgcloud/testing/tgcloudSqliteRuntime.ts`).
- */
-export const SCHEMA_FOREIGN_KEYS = Object.freeze([
-  {
-    childTable: 'devices',
-    childColumn: 'user_id',
-    parentTable: 'users',
-    parentColumn: 'id',
-    onDelete: 'RESTRICT',
-    onUpdate: 'RESTRICT',
-  },
-  {
-    childTable: 'trial_activations',
-    childColumn: 'user_id',
-    parentTable: 'users',
-    parentColumn: 'id',
-    onDelete: 'RESTRICT',
-    onUpdate: 'RESTRICT',
-  },
-]);
 
 // ============================================================================
 // Phase 1.8.5.1.23.5 — Consolidated Synthetic Probe Schema (11 `stg_*` Tables)
@@ -402,85 +379,3 @@ export const stgBackupAuto = table(
     runIdx: index('stg_backup_auto_run_idx').on(t.runId),
   })
 );
-
-export const SYNTHETIC_SCHEMA_VERSION = 'phase-1.8.5.1.23.5-consolidated-11t-v1';
-
-export const SYNTHETIC_PROBE_TABLES = Object.freeze([
-  stgProbeControl,
-  stgProbeEvents,
-  stgProbeCas,
-  stgP5Users,
-  stgP5Subs,
-  stgP5Orders,
-  stgP5Soas,
-  stgP5Fences,
-  stgBackupParents,
-  stgBackupChildren,
-  stgBackupAuto,
-]);
-
-export const SYNTHETIC_PROBE_TABLE_NAMES = Object.freeze([
-  'stg_probe_control',
-  'stg_probe_events',
-  'stg_probe_cas',
-  'stg_p5_users',
-  'stg_p5_subs',
-  'stg_p5_orders',
-  'stg_p5_soas',
-  'stg_p5_fences',
-  'stg_backup_parents',
-  'stg_backup_children',
-  'stg_backup_auto',
-]);
-
-export const SYNTHETIC_BACKUP_TABLE_INVENTORY = Object.freeze([
-  'stg_backup_parents',
-  'stg_backup_children',
-  'stg_backup_auto',
-]);
-
-export const SYNTHETIC_FOREIGN_KEYS = Object.freeze([
-  {
-    childTable: 'stg_p5_subs',
-    childColumn: 'user_id',
-    parentTable: 'stg_p5_users',
-    parentColumn: 'id',
-  },
-  {
-    childTable: 'stg_p5_orders',
-    childColumn: 'user_id',
-    parentTable: 'stg_p5_users',
-    parentColumn: 'id',
-  },
-  {
-    childTable: 'stg_p5_orders',
-    childColumn: 'subscription_id',
-    parentTable: 'stg_p5_subs',
-    parentColumn: 'id',
-  },
-  {
-    childTable: 'stg_p5_soas',
-    childColumn: 'order_id',
-    parentTable: 'stg_p5_orders',
-    parentColumn: 'id',
-  },
-  {
-    childTable: 'stg_p5_soas',
-    childColumn: 'subscription_id',
-    parentTable: 'stg_p5_subs',
-    parentColumn: 'id',
-  },
-  {
-    childTable: 'stg_backup_children',
-    childColumn: 'parent_id',
-    parentTable: 'stg_backup_parents',
-    parentColumn: 'id',
-  },
-  {
-    childTable: 'stg_backup_auto',
-    childColumn: 'parent_id',
-    parentTable: 'stg_backup_parents',
-    parentColumn: 'id',
-  },
-]);
-

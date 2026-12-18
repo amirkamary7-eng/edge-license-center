@@ -33,8 +33,6 @@ import { and, eq, sql } from 'sdk/db';
 import { ConfiguredBackendOwnerTelegramId } from '../lib/ownerConfig.js';
 import { bytesToHex, constantTimeEqualAscii } from '../lib/trialCrypto.js';
 import {
-  SYNTHETIC_PROBE_TABLE_NAMES,
-  SYNTHETIC_SCHEMA_VERSION,
   stgBackupAuto,
   stgBackupChildren,
   stgBackupParents,
@@ -47,6 +45,10 @@ import {
   stgProbeControl,
   stgProbeEvents,
 } from '../schema.js';
+import {
+  SYNTHETIC_PROBE_TABLE_NAMES,
+  SYNTHETIC_SCHEMA_VERSION,
+} from '../lib/schemaMetadata.js';
 import {
   ISOLATE_INSTANCE_ID,
   PROBE_SUITE_VERSION,
@@ -636,28 +638,45 @@ async function consumeBatchChallengeAndFenceSlotOrThrow(
   const tokenHashPrefix = (await sha256Hex(new TextEncoder().encode(token))).slice(0, 16);
   const slotKey = `${tokenHashPrefix}:${workerSlot}`;
   const slotId = `${runId}:${KIND_WORKER_SLOT}:${slotKey}`;
-  const slotInserted = await db
-    .insert(stgProbeControl)
-    .values({
-      id: slotId,
-      runId,
-      kind: KIND_WORKER_SLOT,
-      itemKey: slotKey,
-      ownerTelegramId,
-      probe,
-      action: boundActionKey,
-      status: 'claimed',
-      leaseOwner: `slot_${workerSlot}`,
-      leaseExpiresAtSec: batchExpiresAtSec,
-      attemptCount: 1,
-      usesRemaining: 0,
-      maxUses: 1,
-      payloadJson: JSON.stringify({ workerSlot, probeAction }),
-      createdAt: iso,
-      updatedAt: iso,
-    })
-    .onConflictDoNothing()
-    .returning();
+  const slotInserted = await db.all(
+    sql`INSERT INTO stg_probe_control (
+          id,
+          run_id,
+          kind,
+          item_key,
+          owner_telegram_id,
+          probe,
+          action,
+          status,
+          lease_owner,
+          lease_expires_at_sec,
+          attempt_count,
+          uses_remaining,
+          max_uses,
+          payload_json,
+          created_at,
+          updated_at
+        ) VALUES (
+          ${slotId},
+          ${runId},
+          ${KIND_WORKER_SLOT},
+          ${slotKey},
+          ${ownerTelegramId},
+          ${probe},
+          ${boundActionKey},
+          ${'claimed'},
+          ${`slot_${workerSlot}`},
+          ${batchExpiresAtSec},
+          ${1},
+          ${0},
+          ${1},
+          ${JSON.stringify({ workerSlot, probeAction })},
+          ${iso},
+          ${iso}
+        )
+        ON CONFLICT DO NOTHING
+        RETURNING *`
+  );
 
   if (!Array.isArray(slotInserted) || slotInserted.length !== 1) {
     throw makeError(

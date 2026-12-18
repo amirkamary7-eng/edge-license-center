@@ -17,6 +17,38 @@ export function computeFileSha256(filePath: string): string {
   return hash.digest('hex');
 }
 
+export function assertDistinctDatabasePaths(
+  expressDbPath: string,
+  botOperationalDbPath: string
+): void {
+  if (
+    expressDbPath !== ':memory:' &&
+    botOperationalDbPath !== ':memory:' &&
+    path.resolve(expressDbPath) === path.resolve(botOperationalDbPath)
+  ) {
+    throw new Error(
+      'BACKUP_PATH_COLLISION: SQLITE_DB_PATH and BOT_OPERATIONAL_DB_PATH must resolve to distinct files.'
+    );
+  }
+}
+
+export async function createVerifiedDatabaseBackupFromPath(params: {
+  sourceDbPath: string;
+  backupDir: string;
+  label: string;
+}): Promise<BackupMetadata> {
+  const resolvedSource = path.resolve(params.sourceDbPath);
+  if (!fs.existsSync(resolvedSource)) {
+    throw new Error(`SOURCE_DB_NOT_FOUND: ${resolvedSource}`);
+  }
+  const db = openDatabase(resolvedSource);
+  try {
+    return await createDatabaseBackup(db, params.backupDir, params.label);
+  } finally {
+    db.close();
+  }
+}
+
 /**
  * Performs an online, consistent SQLite WAL backup using better-sqlite3's
  * native SQLite Online Backup API and writes a companion `.sha256` manifest.

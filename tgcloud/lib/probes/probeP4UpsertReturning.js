@@ -44,25 +44,39 @@ function normalizeControlRow(row) {
 async function atomicNonceBurn(db, { runId, scope, nonce, nowSec, expiresAtSec, iso }) {
   const itemKey = `${scope}:${nonce}`;
   const id = `${runId}:${KIND_NONCE}:${itemKey}`;
-  const inserted = await db
-    .insert(stgProbeControl)
-    .values({
-      id,
-      runId,
-      kind: KIND_NONCE,
-      itemKey,
-      status: 'burned',
-      leaseOwner: scope,
-      leaseExpiresAtSec: expiresAtSec,
-      attemptCount: 1,
-      usesRemaining: 0,
-      maxUses: 1,
-      payloadJson: JSON.stringify({ scope, nonce }),
-      createdAt: iso,
-      updatedAt: iso,
-    })
-    .onConflictDoNothing()
-    .returning();
+  const inserted = await db.all(
+    sql`INSERT INTO stg_probe_control (
+          id,
+          run_id,
+          kind,
+          item_key,
+          status,
+          lease_owner,
+          lease_expires_at_sec,
+          attempt_count,
+          uses_remaining,
+          max_uses,
+          payload_json,
+          created_at,
+          updated_at
+        ) VALUES (
+          ${id},
+          ${runId},
+          ${KIND_NONCE},
+          ${itemKey},
+          ${'burned'},
+          ${scope},
+          ${expiresAtSec},
+          ${1},
+          ${0},
+          ${1},
+          ${JSON.stringify({ scope, nonce })},
+          ${iso},
+          ${iso}
+        )
+        ON CONFLICT DO NOTHING
+        RETURNING *`
+  );
 
   if (Array.isArray(inserted) && inserted.length === 1) {
     return { acquired: true, reason: 'FIRST_INSERT', row: normalizeControlRow(inserted[0]) };
@@ -92,25 +106,39 @@ async function atomicLeaseClaim(db, { runId, claimKey, workerId, nowSec, leaseTt
   const leaseExpiresAtSec = nowSec + leaseTtlSec;
 
   // Step 1: Attempt fresh insert (wins if claim does not exist yet)
-  const inserted = await db
-    .insert(stgProbeControl)
-    .values({
-      id,
-      runId,
-      kind: KIND_CLAIM,
-      itemKey: claimKey,
-      status: 'claimed',
-      leaseOwner: workerId,
-      leaseExpiresAtSec,
-      attemptCount: 1,
-      usesRemaining: 0,
-      maxUses: 0,
-      payloadJson: JSON.stringify({ claimKey }),
-      createdAt: iso,
-      updatedAt: iso,
-    })
-    .onConflictDoNothing()
-    .returning();
+  const inserted = await db.all(
+    sql`INSERT INTO stg_probe_control (
+          id,
+          run_id,
+          kind,
+          item_key,
+          status,
+          lease_owner,
+          lease_expires_at_sec,
+          attempt_count,
+          uses_remaining,
+          max_uses,
+          payload_json,
+          created_at,
+          updated_at
+        ) VALUES (
+          ${id},
+          ${runId},
+          ${KIND_CLAIM},
+          ${claimKey},
+          ${'claimed'},
+          ${workerId},
+          ${leaseExpiresAtSec},
+          ${1},
+          ${0},
+          ${0},
+          ${JSON.stringify({ claimKey })},
+          ${iso},
+          ${iso}
+        )
+        ON CONFLICT DO NOTHING
+        RETURNING *`
+  );
 
   if (Array.isArray(inserted) && inserted.length === 1) {
     return { acquired: true, mode: 'FRESH_INSERT', row: normalizeControlRow(inserted[0]) };

@@ -8,7 +8,7 @@
  */
 
 import { db as defaultSdkDb } from 'sdk';
-import { eq, and } from 'sdk/db';
+import { eq, and, sql } from 'sdk/db';
 import { stgProbeControl } from '../schema.js';
 import {
   PROBE_SUITE_VERSION,
@@ -51,27 +51,43 @@ export function createProbeP6AsyncTaskHandler(deps = {}) {
       .returning();
 
     if (!Array.isArray(updated) || updated.length === 0) {
-      await db
-        .insert(stgProbeControl)
-        .values({
-          id: `${runId}:p6_outbox:${itemKey}`,
-          runId,
-          kind: 'p6_outbox',
-          itemKey,
-          status: 'completed',
-          leaseOwner: 'probeP6AsyncTask',
-          leaseExpiresAtSec: 0,
-          attemptCount: 1,
-          usesRemaining: 0,
-          maxUses: 0,
-          payloadJson: JSON.stringify({
-            completedAt: clock.iso,
-            isolateInstanceId: ISOLATE_INSTANCE_ID,
-          }),
-          createdAt: clock.iso,
-          updatedAt: clock.iso,
-        })
-        .onConflictDoNothing();
+      const outboxId = `${runId}:p6_outbox:${itemKey}`;
+      const outboxPayloadJson = JSON.stringify({
+        completedAt: clock.iso,
+        isolateInstanceId: ISOLATE_INSTANCE_ID,
+      });
+      await db.run(
+        sql`INSERT INTO stg_probe_control (
+              id,
+              run_id,
+              kind,
+              item_key,
+              status,
+              lease_owner,
+              lease_expires_at_sec,
+              attempt_count,
+              uses_remaining,
+              max_uses,
+              payload_json,
+              created_at,
+              updated_at
+            ) VALUES (
+              ${outboxId},
+              ${runId},
+              ${'p6_outbox'},
+              ${itemKey},
+              ${'completed'},
+              ${'probeP6AsyncTask'},
+              ${0},
+              ${1},
+              ${0},
+              ${0},
+              ${outboxPayloadJson},
+              ${clock.iso},
+              ${clock.iso}
+            )
+            ON CONFLICT DO NOTHING`
+      );
     }
 
     return {

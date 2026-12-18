@@ -485,6 +485,7 @@ export function createTgcloudSqliteClient(sqlite: Database.Database) {
     insert(tbl: TableSchema) {
       let rowsToInsert: Record<string, unknown>[] = [];
       let ignoreConflict = false;
+      let conflictTargetCol: ColumnDef | null = null;
       let withReturning = false;
 
       const executeInsert = () => {
@@ -505,7 +506,11 @@ export function createTgcloudSqliteClient(sqlite: Database.Database) {
             }
           }
 
-          const conflictClause = ignoreConflict ? ' ON CONFLICT DO NOTHING' : '';
+          const conflictClause = ignoreConflict
+            ? conflictTargetCol
+              ? ` ON CONFLICT ("${conflictTargetCol.sqlName}") DO NOTHING`
+              : ' ON CONFLICT DO NOTHING'
+            : '';
           const returningClause = withReturning ? ' RETURNING *' : '';
           const q = `INSERT INTO "${tbl.__tableName}" (${sqlColNames.join(', ')}) VALUES (${placeholders.join(', ')})${conflictClause}${returningClause}`;
 
@@ -537,8 +542,24 @@ export function createTgcloudSqliteClient(sqlite: Database.Database) {
           rowsToInsert = Array.isArray(vals) ? vals : [vals];
           return builder;
         },
-        onConflictDoNothing() {
+        onConflictDoNothing(opts?: { target?: ColumnDef }) {
           ignoreConflict = true;
+          if (opts && opts.target !== undefined) {
+            const target = opts.target;
+            if (!target || target.kind !== 'column' || !target.sqlName) {
+              throw new Error(
+                'TGCLOUD_SDK_ERROR: onConflictDoNothing({ target }) requires a valid column reference.'
+              );
+            }
+            if (target.tableName && target.tableName !== tbl.__tableName) {
+              throw new Error(
+                `TGCLOUD_SDK_ERROR: onConflictDoNothing({ target }) column "${target.sqlName}" belongs to "${target.tableName}", not "${tbl.__tableName}".`
+              );
+            }
+            conflictTargetCol = target;
+          } else {
+            conflictTargetCol = null;
+          }
           return builder;
         },
         returning() {

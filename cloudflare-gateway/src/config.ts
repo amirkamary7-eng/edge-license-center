@@ -26,15 +26,18 @@ function parseBoundedInt(
   return Math.min(parsed, max);
 }
 
-function parseEnvironment(raw: string | undefined): GatewayEnvironment {
+export function parseEnvironment(raw: string | undefined): GatewayEnvironment {
   const normalized = raw?.trim().toLowerCase();
-  if (normalized === 'development' || normalized === 'test') {
+  if (normalized === 'development' || normalized === 'staging' || normalized === 'test') {
     return normalized;
   }
   return 'production';
 }
 
-function parseOrigins(raw: string | undefined): readonly string[] {
+function parseOrigins(
+  raw: string | undefined,
+  allowInsecureHttpOrigins = false
+): readonly string[] {
   if (!raw || !raw.trim()) return [];
   const origins: string[] = [];
   for (const part of raw.split(',')) {
@@ -45,7 +48,7 @@ function parseOrigins(raw: string | undefined): readonly string[] {
     }
     try {
       const parsed = new URL(trimmed);
-      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      if (parsed.protocol === 'https:' || (allowInsecureHttpOrigins && parsed.protocol === 'http:')) {
         origins.push(parsed.origin);
       }
     } catch {
@@ -77,7 +80,7 @@ export function resolveGatewayConfig(env: WorkerEnv): GatewayConfig {
     commercialRequested && telegramConnectivityStatus === 'verified';
 
   const allowInsecureLocalHttp =
-    environment !== 'production' &&
+    (environment === 'development' || environment === 'test') &&
     env.ALLOW_INSECURE_LOCAL_HTTP?.trim().toLowerCase() === 'true';
 
   return Object.freeze({
@@ -85,7 +88,7 @@ export function resolveGatewayConfig(env: WorkerEnv): GatewayConfig {
     serviceVersion: env.SERVICE_VERSION?.trim() || '1.7.0',
     gatewayPhase: env.GATEWAY_PHASE?.trim() || '1.7.0',
     environment,
-    allowedOrigins: parseOrigins(env.ALLOWED_ORIGINS),
+    allowedOrigins: parseOrigins(env.ALLOWED_ORIGINS, allowInsecureLocalHttp),
     maxPayloadBytes: parseBoundedInt(
       env.MAX_PAYLOAD_BYTES,
       DEFAULT_MAX_PAYLOAD_BYTES,
