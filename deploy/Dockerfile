@@ -10,8 +10,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 make g++ \
     && rm -rf /var/lib/apt/lists/*
 
-COPY package.json ./
-RUN npm install
+# Deterministic Node/npm installation using committed package-lock.json
+COPY package.json package-lock.json ./
+RUN npm ci
 
 COPY . .
 RUN npm run build

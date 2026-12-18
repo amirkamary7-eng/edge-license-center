@@ -3,8 +3,9 @@
 ## 1. Local Installation
 
 ```bash
-# 1. Install dependencies
-npm install
+# 1. Install dependencies deterministically from package-lock.json (canonical for Node/Docker/CI)
+#    Note: bun.lock mirrors the same pinned direct versions for Bun-based sandbox environments.
+npm ci
 
 # 2. Create local environment file (never commit .env)
 cp .env.example .env

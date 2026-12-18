@@ -16,6 +16,7 @@
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250409.0",
+    "@types/node": "^22.14.0",
     "esbuild": "^0.25.0",
     "typescript": "^5.8.2",
     "vitest": "^3.1.1",
