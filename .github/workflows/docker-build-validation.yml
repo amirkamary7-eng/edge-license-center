@@ -1,0 +1,134 @@
+name: Docker Build Validation
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-build-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docker-build-validation:
+    name: Validate Production Docker Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify checked-out commit and required build files
+        run: |
+          set -euo pipefail
+          echo "Commit SHA: $(git rev-parse HEAD)"
+          echo "Branch / Ref: ${GITHUB_REF}"
+          for required in deploy/Dockerfile package.json package-lock.json .dockerignore; do
+            test -f "$required"
+          done
+
+      - name: Set up Docker Buildx (BuildKit)
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build production image locally with BuildKit (no registry push)
+        env:
+          DOCKER_BUILDKIT: "1"
+        run: |
+          set -euo pipefail
+          docker build \
+            --progress=plain \
+            -f deploy/Dockerfile \
+            -t edge-license-center:p0-check \
+            .
+
+      - name: Inspect built image metadata and runtime configuration
+        run: |
+          set -euo pipefail
+          IMAGE_ID="$(docker image inspect edge-license-center:p0-check --format '{{.Id}}')"
+          IMAGE_SIZE_BYTES="$(docker image inspect edge-license-center:p0-check --format '{{.Size}}')"
+          IMAGE_SIZE_HUMAN="$(docker images edge-license-center:p0-check --format '{{.Size}}')"
+          IMAGE_CMD="$(docker image inspect edge-license-center:p0-check --format '{{json .Config.Cmd}}')"
+          IMAGE_ENTRYPOINT="$(docker image inspect edge-license-center:p0-check --format '{{json .Config.Entrypoint}}')"
+          IMAGE_PORTS="$(docker image inspect edge-license-center:p0-check --format '{{json .Config.ExposedPorts}}')"
+          IMAGE_VOLUMES="$(docker image inspect edge-license-center:p0-check --format '{{json .Config.Volumes}}')"
+          IMAGE_USER="$(docker image inspect edge-license-center:p0-check --format '{{.Config.User}}')"
+          IMAGE_WORKDIR="$(docker image inspect edge-license-center:p0-check --format '{{.Config.WorkingDir}}')"
+
+          echo "Image ID: ${IMAGE_ID}"
+          echo "Image Size: ${IMAGE_SIZE_HUMAN} (${IMAGE_SIZE_BYTES} bytes)"
+          echo "Entrypoint: ${IMAGE_ENTRYPOINT}"
+          echo "Cmd: ${IMAGE_CMD}"
+          echo "ExposedPorts: ${IMAGE_PORTS}"
+          echo "Volumes: ${IMAGE_VOLUMES}"
+          echo "User: ${IMAGE_USER}"
+          echo "WorkingDir: ${IMAGE_WORKDIR}"
+
+          test "${IMAGE_CMD}" = '["node","dist-server/server.mjs"]'
+          echo "${IMAGE_PORTS}" | grep -q '"3000/tcp"'
+          echo "${IMAGE_VOLUMES}" | grep -q '"/data"'
+          test "${IMAGE_USER}" = "node"
+
+      - name: Verify built artifacts, migrations, and Node/SQLite compatibility inside image
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint sh edge-license-center:p0-check -c '
+            set -eu
+            echo "Container Node.js: $(node -v)"
+            test -f /app/dist/index.html
+            test -f /app/dist-server/server.mjs
+            ls -la /app/dist-server/migrations
+            for m in 001_initial_schema.sql 002_seed_core_data.sql 003_phase1_hardening.sql 004_payment_concurrency_guards.sql; do
+              test -f "/app/dist-server/migrations/$m"
+            done
+            node -e "import(\"better-sqlite3\").then(m => { const Db = m.default; const db = new Db(\":memory:\"); console.log(\"SQLite ok:\", db.prepare(\"SELECT 1 AS ok\").get()); db.close(); })"
+          '
+
+      - name: Run ephemeral zero-secret container smoke test
+        run: |
+          set -euo pipefail
+          CONTAINER_NAME="edge-p0-smoke-${GITHUB_RUN_ID}"
+          EPHEMERAL_SESSION_SECRET="$(openssl rand -hex 36)"
+          trap 'docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true' EXIT
+
+          docker run -d \
+            --name "$CONTAINER_NAME" \
+            -p 127.0.0.1:13000:3000 \
+            -e NODE_ENV=production \
+            -e PORT=3000 \
+            -e SQLITE_DB_PATH=/tmp/smoke_edge.sqlite \
+            -e BOT_OPERATIONAL_DB_PATH=/tmp/smoke_bot.sqlite \
+            -e SQLITE_BACKUP_DIR=/tmp/smoke_backups \
+            -e PAYMENT_VERIFICATION_MODE=DRY_RUN \
+            -e LICENSE_ISSUANCE_MODE=DRY_RUN \
+            -e TELEGRAM_BOT_SEND_ENABLED=false \
+            -e SCHEDULER_ENABLED=false \
+            -e ALLOW_PHASE0_PREVIEW_SESSION=false \
+            -e SESSION_SECRET="$EPHEMERAL_SESSION_SECRET" \
+            edge-license-center:p0-check >/dev/null
+
+          unset EPHEMERAL_SESSION_SECRET
+
+          READY=0
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:13000/api/v1/health >/tmp/health.json 2>/dev/null; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$READY" -ne 1 ]; then
+            echo "Container failed health check; printing container logs:"
+            docker logs "$CONTAINER_NAME" || true
+            exit 1
+          fi
+
+          cat /tmp/health.json
+          echo ""
+          curl -fsS -o /tmp/spa.html -w "SPA HTTP Status: %{http_code}\n" http://127.0.0.1:13000/
+          grep -qi "<!doctype html" /tmp/spa.html
+          docker logs "$CONTAINER_NAME" | grep -E "edge_license_center_boot|listening"
