@@ -620,8 +620,8 @@ describe('Phase 57.2.7A.2 — Final Local RPC Adapter Hardening', () => {
       expect(parseRetryAfterHeader('Sat, 19 Dec 2026 12:00:00 GMT', nowMs)).toBe(0); // past date -> 0
       expect(parseRetryAfterHeader('Sun, 20 Dec 2026 12:00:15 GMT', nowMs)).toBe(15);
       expect(parseRetryAfterHeader('9999999', nowMs)).toBe(MAX_RETRY_AFTER_SECONDS);
-      // Documented quirk: V8 Date.parse('-5') parses as a past date, so current parser returns 0 rather than null.
-      expect(parseRetryAfterHeader('-5', nowMs)).toBe(0);
+      // Phase 57.2.7A.4: negative numeric strings like '-5' are strictly rejected (no longer parsed via Date.parse).
+      expect(parseRetryAfterHeader('-5', nowMs)).toBeNull();
       expect(parseRetryAfterHeader('not-a-date', nowMs)).toBeNull();
       expect(parseRetryAfterHeader('', nowMs)).toBeNull();
       expect(parseRetryAfterHeader(null as unknown as string, nowMs)).toBeNull();

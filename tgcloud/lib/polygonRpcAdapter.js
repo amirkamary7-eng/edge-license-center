@@ -441,24 +441,173 @@ export function validateAllowlistedRpcUrls(allowlistedUrls) {
   };
 }
 
-/**
- * Safely parses HTTP `Retry-After` (delta-seconds or HTTP-date) into non-negative seconds.
- *
- * NOTE: Intentionally returns `0` for `Retry-After: 0` or a past HTTP-date (clamped to
- * `[0, MAX_RETRY_AFTER_SECONDS]`). This adapter contains NO retry loop or scheduler.
- * Any future caller retrying HTTP 429 MUST enforce its own minimum backoff delay and
- * independent maximum-attempt budget rather than immediately retrying on `retryAfterSec === 0`.
- */
-export function parseRetryAfterHeader(headerValue, nowMs = Date.now()) {
-  if (typeof headerValue !== 'string') {
+const DELTA_SECONDS_REGEX = /^\d+$/;
+const IMF_FIXDATE_REGEX =
+  /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/;
+const RFC850_DATE_REGEX =
+  /^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d{2})-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT$/;
+const ASCTIME_DATE_REGEX =
+  /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) ( \d|\d{2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/;
+
+const HTTP_MONTH_MAP = Object.freeze({
+  Jan: 0,
+  Feb: 1,
+  Mar: 2,
+  Apr: 3,
+  May: 4,
+  Jun: 5,
+  Jul: 6,
+  Aug: 7,
+  Sep: 8,
+  Oct: 9,
+  Nov: 10,
+  Dec: 11,
+});
+
+const HTTP_DAY_SHORT_MAP = Object.freeze({
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+});
+
+const HTTP_DAY_LONG_MAP = Object.freeze({
+  Sunday: 0,
+  Monday: 1,
+  Tuesday: 2,
+  Wednesday: 3,
+  Thursday: 4,
+  Friday: 5,
+  Saturday: 6,
+});
+
+const MIN_HTTP_DATE_YEAR = 1970;
+const MAX_HTTP_DATE_YEAR = 9999;
+
+function parseStrictHttpDateMs(clean, nowMs) {
+  let expectedDay;
+  let day;
+  let month;
+  let year;
+  let hour;
+  let minute;
+  let second;
+
+  const imfMatch = IMF_FIXDATE_REGEX.exec(clean);
+  if (imfMatch) {
+    expectedDay = HTTP_DAY_SHORT_MAP[imfMatch[1]];
+    day = Number.parseInt(imfMatch[2], 10);
+    month = HTTP_MONTH_MAP[imfMatch[3]];
+    year = Number.parseInt(imfMatch[4], 10);
+    hour = Number.parseInt(imfMatch[5], 10);
+    minute = Number.parseInt(imfMatch[6], 10);
+    second = Number.parseInt(imfMatch[7], 10);
+  } else {
+    const rfc850Match = RFC850_DATE_REGEX.exec(clean);
+    if (rfc850Match) {
+      expectedDay = HTTP_DAY_LONG_MAP[rfc850Match[1]];
+      day = Number.parseInt(rfc850Match[2], 10);
+      month = HTTP_MONTH_MAP[rfc850Match[3]];
+      const twoDigitYear = Number.parseInt(rfc850Match[4], 10);
+      const currentYear = new Date(nowMs).getUTCFullYear();
+      let resolvedYear = Math.floor(currentYear / 100) * 100 + twoDigitYear;
+      // RFC 9110 §5.6.7 two-digit year sliding window (+/- 50 years)
+      if (resolvedYear - currentYear > 50) {
+        resolvedYear -= 100;
+      } else if (currentYear - resolvedYear > 50) {
+        resolvedYear += 100;
+      }
+      year = resolvedYear;
+      hour = Number.parseInt(rfc850Match[5], 10);
+      minute = Number.parseInt(rfc850Match[6], 10);
+      second = Number.parseInt(rfc850Match[7], 10);
+    } else {
+      const asctimeMatch = ASCTIME_DATE_REGEX.exec(clean);
+      if (!asctimeMatch) {
+        return null;
+      }
+      expectedDay = HTTP_DAY_SHORT_MAP[asctimeMatch[1]];
+      month = HTTP_MONTH_MAP[asctimeMatch[2]];
+      day = Number.parseInt(asctimeMatch[3].trim(), 10);
+      hour = Number.parseInt(asctimeMatch[4], 10);
+      minute = Number.parseInt(asctimeMatch[5], 10);
+      second = Number.parseInt(asctimeMatch[6], 10);
+      year = Number.parseInt(asctimeMatch[7], 10);
+    }
+  }
+
+  if (
+    expectedDay === undefined ||
+    month === undefined ||
+    !Number.isInteger(year) ||
+    year < MIN_HTTP_DATE_YEAR ||
+    year > MAX_HTTP_DATE_YEAR ||
+    day < 1 ||
+    day > 31 ||
+    hour < 0 ||
+    hour > 23 ||
+    minute < 0 ||
+    minute > 59 ||
+    second < 0 ||
+    second > 59
+  ) {
     return null;
   }
-  const clean = headerValue.trim();
+
+  const targetMs = Date.UTC(year, month, day, hour, minute, second);
+  if (!Number.isFinite(targetMs)) {
+    return null;
+  }
+
+  const verified = new Date(targetMs);
+  if (
+    verified.getUTCFullYear() !== year ||
+    verified.getUTCMonth() !== month ||
+    verified.getUTCDate() !== day ||
+    verified.getUTCHours() !== hour ||
+    verified.getUTCMinutes() !== minute ||
+    verified.getUTCSeconds() !== second ||
+    verified.getUTCDay() !== expectedDay
+  ) {
+    return null;
+  }
+
+  return targetMs;
+}
+
+/**
+ * Strictly parses HTTP `Retry-After` (RFC 9110 §10.2.3 & §5.6.7) into non-negative seconds
+ * clamped to `[0, MAX_RETRY_AFTER_SECONDS]`. NEVER delegates arbitrary strings to `Date.parse()`.
+ *
+ * Accepted formats ONLY:
+ * 1. Non-negative integer `delta-seconds` (`1*DIGIT`, ASCII `0-9` only; rejects `-5`, `-0`, `+5`, decimals).
+ * 2. Valid RFC 9110 `HTTP-date`: IMF-fixdate, RFC 850 obs-date, or ANSI C asctime() date,
+ *    with exact calendar/leap-year/weekday/year-range (`1970..9999`) verification.
+ *
+ * Returns `null` on any invalid, negative, signed, malformed, extra-character, or out-of-range value
+ * so HTTP 429 fails closed as non-retryable (`retryable: false`).
+ *
+ * Retry Policy Contract:
+ * - This adapter ONLY parses `Retry-After`; it performs NO retry loop or scheduling.
+ * - Any future caller retrying HTTP 429 MUST enforce a minimum backoff delay with jitter.
+ * - Any future caller MUST enforce an independent maximum retry-attempt budget.
+ * - `retryAfterSec === 0` (from `Retry-After: 0` or a valid past HTTP-date) is NOT permission
+ *   for immediate or unbounded retries.
+ */
+export function parseRetryAfterHeader(headerValue, nowMs = Date.now()) {
+  if (typeof headerValue !== 'string' || !Number.isFinite(nowMs)) {
+    return null;
+  }
+  // Strip RFC 9110 optional whitespace (SP / HTAB) only; reject CR/LF and other control chars.
+  const clean = headerValue.replace(/^[ \t]+|[ \t]+$/g, '');
   if (!clean) {
     return null;
   }
 
-  if (/^\d+$/.test(clean)) {
+  if (DELTA_SECONDS_REGEX.test(clean)) {
     const seconds = Number.parseInt(clean, 10);
     if (!Number.isSafeInteger(seconds) || seconds < 0) {
       return null;
@@ -466,10 +615,11 @@ export function parseRetryAfterHeader(headerValue, nowMs = Date.now()) {
     return Math.min(seconds, MAX_RETRY_AFTER_SECONDS);
   }
 
-  const targetMs = Date.parse(clean);
-  if (!Number.isFinite(targetMs)) {
+  const targetMs = parseStrictHttpDateMs(clean, nowMs);
+  if (targetMs === null) {
     return null;
   }
+
   const deltaSec = Math.max(0, Math.ceil((targetMs - nowMs) / 1000));
   return Math.min(deltaSec, MAX_RETRY_AFTER_SECONDS);
 }
