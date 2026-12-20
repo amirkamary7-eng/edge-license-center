@@ -379,3 +379,324 @@ export const stgBackupAuto = table(
     runIdx: index('stg_backup_auto_run_idx').on(t.runId),
   })
 );
+
+// ============================================================================
+// Phase 57.2.2 — Canonical Commercial Schema (10 Additive Production Tables)
+//
+// Compatibility & isolation rules:
+// - Strictly additive: ZERO changes to the 5 Trial tables or 11 `stg_*` tables.
+// - NO `.references()` or `foreignKey()` calls (unsupported in `@tgcloud/cli@0.3.0`).
+// - NO partial unique indexes (`uniqueIndex(...).where(...)`) — avoids unverified
+//   cloud SQLite behavior by using explicit deterministic slot-key columns inside
+//   standard `unique(...).on(...)` constraints (`'OPEN'` / `'CLOSED:<orderCode>'`,
+//   `'ACTIVE'` / `'CLOSED:<id>'`, `'LOCK'` / `'MUT:<id>'`).
+// - Declarative foreign-key relationships live exclusively in
+//   `tgcloud/lib/schemaMetadata.js` (`COMMERCIAL_FOREIGN_KEYS`).
+// ============================================================================
+
+/**
+ * C1. Authoritative Commercial Subscription Plans (`plans`)
+ * Server-side source of truth for plan pricing, duration, and max devices.
+ */
+export const plans = table(
+  'plans',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    code: text('code').notNull().unique(), // EDGE_1M | EDGE_3M | EDGE_6M | EDGE_12M
+    nameEn: text('name_en').notNull(),
+    nameFa: text('name_fa').notNull(),
+    durationMonths: integer('duration_months').notNull(),
+    durationDays: integer('duration_days').notNull(),
+    priceUsdcMicro: integer('price_usdc_micro').notNull(),
+    priceUsdDisplay: text('price_usd_display').notNull(),
+    maxDevices: integer('max_devices').notNull(),
+    isActive: integer('is_active').notNull().default(1), // 1 = active | 0 = inactive
+    sortOrder: integer('sort_order').notNull().default(0),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (t) => ({
+    activeSortIdx: index('plans_active_sort_idx').on(t.isActive, t.sortOrder),
+  })
+);
+
+/**
+ * C2. Canonical Commercial Orders (`orders`)
+ * Enforces open-order dedupe per (user_id, plan_code) and payable-amount uniqueness
+ * via standard UNIQUE constraints on slot keys (`open_slot_key`, `payable_slot_key`)
+ * without partial unique indexes.
+ * Stores immutable payment snapshot fields + `snapshot_hash` (SHA-256 hex).
+ */
+export const orders = table(
+  'orders',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    orderCode: text('order_code').notNull().unique(),
+    userId: integer('user_id').notNull(),
+    telegramId: text('telegram_id').notNull(),
+    planId: integer('plan_id').notNull(),
+    planCode: text('plan_code').notNull(),
+    orderType: text('order_type').notNull().default('new'), // new | renewal | upgrade
+    targetSubscriptionId: integer('target_subscription_id'),
+    status: text('status').notNull(), // draft_phase0 | pending_payment | tx_submitted | verifying | confirmed | cancelled | expired | rejected
+    paymentMode: text('payment_mode').notNull().default('DRY_RUN'), // DRY_RUN (Phase 57.2.2 mandatory) | LIVE (blocked)
+    openSlotKey: text('open_slot_key').notNull(), // 'OPEN' while active/open | 'CLOSED:<orderCode>' when terminal
+    payableSlotKey: text('payable_slot_key').notNull().unique(), // '<payableAmountUsdcMicro>' while held | 'CLOSED:<orderCode>' when released
+    chainId: integer('chain_id').notNull(),
+    network: text('network').notNull(),
+    tokenContract: text('token_contract').notNull(),
+    tokenDecimals: integer('token_decimals').notNull(),
+    receiverWallet: text('receiver_wallet').notNull(),
+    expectedSenderWallet: text('expected_sender_wallet'),
+    baseAmountUsdcMicro: integer('base_amount_usdc_micro').notNull(),
+    uniqueOffsetMicro: integer('unique_offset_micro').notNull(),
+    payableAmountUsdcMicro: integer('payable_amount_usdc_micro').notNull(),
+    baseAmountUsd: text('base_amount_usd').notNull(),
+    configVersion: integer('config_version').notNull(),
+    snapshotHash: text('snapshot_hash').notNull(),
+    version: integer('version').notNull().default(1),
+    cancelReason: text('cancel_reason'),
+    cancelledAt: text('cancelled_at'),
+    expiresAt: text('expires_at').notNull(),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (t) => ({
+    openUserPlanUq: unique('orders_open_user_plan_uq').on(t.userId, t.planCode, t.openSlotKey),
+    userStatusIdx: index('orders_user_status_idx').on(t.userId, t.status),
+    statusExpiresIdx: index('orders_status_expires_idx').on(t.status, t.expiresAt),
+    telegramStatusIdx: index('orders_telegram_status_idx').on(t.telegramId, t.status),
+  })
+);
+
+/**
+ * C3. On-Chain Payments (`payments`)
+ * One active payment per order via `UNIQUE(order_id, active_slot_key)` and
+ * global transaction hash uniqueness via `tx_hash`.
+ */
+export const payments = table(
+  'payments',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    orderId: integer('order_id').notNull(),
+    orderCode: text('order_code').notNull(),
+    userId: integer('user_id').notNull(),
+    telegramId: text('telegram_id').notNull(),
+    txHash: text('tx_hash').notNull().unique(),
+    activeSlotKey: text('active_slot_key').notNull(), // 'ACTIVE' | 'REJECTED:<txHash>'
+    chainId: integer('chain_id').notNull(),
+    network: text('network').notNull(),
+    tokenContract: text('token_contract').notNull(),
+    senderAddress: text('sender_address').notNull(),
+    receiverAddress: text('receiver_address').notNull(),
+    amountUsdcMicro: integer('amount_usdc_micro').notNull(),
+    blockNumber: integer('block_number'),
+    confirmations: integer('confirmations').notNull().default(0),
+    status: text('status').notNull(), // submitted | verifying | confirmed | rejected
+    verificationNote: text('verification_note'),
+    verifiedAt: text('verified_at'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (t) => ({
+    orderActiveUq: unique('payments_order_active_uq').on(t.orderId, t.activeSlotKey),
+    userStatusIdx: index('payments_user_status_idx').on(t.userId, t.status),
+    orderCodeIdx: index('payments_order_code_idx').on(t.orderCode),
+  })
+);
+
+/**
+ * C4. Authoritative Commercial Subscriptions (`subscriptions`)
+ * At most one active subscription per user via `UNIQUE(user_id, active_slot_key)`.
+ */
+export const subscriptions = table(
+  'subscriptions',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    userId: integer('user_id').notNull(),
+    telegramId: text('telegram_id').notNull(),
+    planId: integer('plan_id').notNull(),
+    planCode: text('plan_code').notNull(),
+    orderId: integer('order_id').notNull().unique(),
+    activeSlotKey: text('active_slot_key').notNull(), // 'ACTIVE' | 'CLOSED:<orderId>'
+    status: text('status').notNull(), // active | expired | suspended | revoked
+    commercialVersion: integer('commercial_version').notNull().default(1),
+    clearedRestrictionEpoch: integer('cleared_restriction_epoch').notNull().default(0),
+    startsAt: text('starts_at').notNull(),
+    expiresAt: text('expires_at').notNull(),
+    lastAppliedOrderCode: text('last_applied_order_code'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (t) => ({
+    userActiveUq: unique('subscriptions_user_active_uq').on(t.userId, t.activeSlotKey),
+    userStatusIdx: index('subscriptions_user_status_idx').on(t.userId, t.status),
+    expiresIdx: index('subscriptions_expires_idx').on(t.status, t.expiresAt),
+  })
+);
+
+/**
+ * C5. Issued Commercial Licenses (`licenses`)
+ */
+export const licenses = table(
+  'licenses',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    licenseKey: text('license_key').notNull().unique(),
+    subscriptionId: integer('subscription_id').notNull().unique(),
+    userId: integer('user_id').notNull(),
+    telegramId: text('telegram_id').notNull(),
+    rsaKeyId: text('rsa_key_id').notNull(),
+    payloadJson: text('payload_json').notNull(),
+    signatureBase64: text('signature_base64').notNull(),
+    status: text('status').notNull(), // active | expired | suspended | revoked
+    maxDevices: integer('max_devices').notNull(),
+    issuedAt: text('issued_at').notNull(),
+    expiresAt: text('expires_at').notNull(),
+    revokedAt: text('revoked_at'),
+    revokeReason: text('revoke_reason'),
+    lastValidatedAt: text('last_validated_at'),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (t) => ({
+    userStatusIdx: index('licenses_user_status_idx').on(t.userId, t.status),
+  })
+);
+
+/**
+ * C6. License State Transition History (`license_history`)
+ */
+export const licenseHistory = table(
+  'license_history',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    licenseId: integer('license_id').notNull(),
+    action: text('action').notNull(),
+    previousStatus: text('previous_status'),
+    newStatus: text('new_status').notNull(),
+    actorType: text('actor_type').notNull(), // system | user | admin
+    actorId: text('actor_id').notNull(),
+    reason: text('reason'),
+    metadataJson: text('metadata_json').notNull().default('{}'),
+    createdAt: text('created_at').notNull(),
+  },
+  (t) => ({
+    licenseCreatedIdx: index('license_history_license_created_idx').on(t.licenseId, t.createdAt),
+  })
+);
+
+/**
+ * C7. Commercial Request Idempotency Store (`commercial_idempotency`)
+ * Supports atomic claim, conflict detection via `request_hash`, exact response
+ * replay, and stale-lease recovery (`lease_owner`, `lease_expires_at`).
+ */
+export const commercialIdempotency = table(
+  'commercial_idempotency',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    scope: text('scope').notNull(),
+    idempotencyKey: text('idempotency_key').notNull(),
+    actorId: text('actor_id').notNull(),
+    requestHash: text('request_hash').notNull(),
+    status: text('status').notNull(), // in_progress | completed | failed
+    responseCode: integer('response_code'),
+    responseBodyJson: text('response_body_json'),
+    leaseOwner: text('lease_owner'),
+    leaseExpiresAt: text('lease_expires_at').notNull(),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+    expiresAt: text('expires_at').notNull(),
+  },
+  (t) => ({
+    scopeKeyUq: unique('commercial_idempotency_scope_key_uq').on(t.scope, t.idempotencyKey),
+    expiresIdx: index('commercial_idempotency_expires_idx').on(t.expiresAt),
+  })
+);
+
+/**
+ * C8. Subscription Order Applications / Causal Markers (`subscription_order_applications`)
+ * Guarantees each confirmed order is applied at most once and strictly advances
+ * `commercial_version` on the target subscription.
+ */
+export const subscriptionOrderApplications = table(
+  'subscription_order_applications',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    orderCode: text('order_code').notNull().unique(),
+    subscriptionId: integer('subscription_id').notNull(),
+    baseCommercialVersion: integer('base_commercial_version').notNull(),
+    targetCommercialVersion: integer('target_commercial_version').notNull(),
+    targetStatus: text('target_status').notNull(),
+    targetExpiresAt: text('target_expires_at').notNull(),
+    appliedAt: text('applied_at').notNull(),
+  },
+  (t) => ({
+    subTargetVerUq: unique('sub_order_apps_sub_target_ver_uq').on(
+      t.subscriptionId,
+      t.targetCommercialVersion
+    ),
+  })
+);
+
+/**
+ * C9. Commercial Entity Fences (`entity_fences`)
+ * Single-active-lock semantics via `UNIQUE(fence_kind, entity_type, entity_id, lock_slot_key)`
+ * (`lock_slot_key='LOCK'` for locks; unique slot IDs for mutation records).
+ */
+export const entityFences = table(
+  'entity_fences',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    fenceKind: text('fence_kind').notNull(), // lock | mutation
+    entityType: text('entity_type').notNull(), // user | subscription | order | license
+    entityId: text('entity_id').notNull(),
+    lockSlotKey: text('lock_slot_key').notNull(), // 'LOCK' | 'MUT:<unique>' | 'RELEASED:<unique>'
+    lockHolder: text('lock_holder'),
+    state: text('state').notNull(), // active | reserved | committed | aborted | released
+    expiresAt: text('expires_at').notNull(),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (t) => ({
+    fenceSlotUq: unique('entity_fences_slot_uq').on(
+      t.fenceKind,
+      t.entityType,
+      t.entityId,
+      t.lockSlotKey
+    ),
+    lookupIdx: index('entity_fences_lookup_idx').on(
+      t.fenceKind,
+      t.entityType,
+      t.entityId,
+      t.state
+    ),
+  })
+);
+
+/**
+ * C10. Commercial Refunds Ledger (`refunds`)
+ */
+export const refunds = table(
+  'refunds',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    refundCode: text('refund_code').notNull().unique(),
+    orderCode: text('order_code').notNull(),
+    paymentId: integer('payment_id'),
+    userId: integer('user_id').notNull(),
+    amountUsdcMicro: integer('amount_usdc_micro').notNull(),
+    tokenContract: text('token_contract').notNull(),
+    chainId: integer('chain_id').notNull(),
+    status: text('status').notNull(), // requested | approved | rejected | executed | failed
+    reason: text('reason').notNull(),
+    refundTxHash: text('refund_tx_hash'),
+    requestedBy: text('requested_by').notNull(),
+    approvedBy: text('approved_by'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (t) => ({
+    orderIdx: index('refunds_order_code_idx').on(t.orderCode),
+    userStatusIdx: index('refunds_user_status_idx').on(t.userId, t.status),
+  })
+);

@@ -384,7 +384,7 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
       subtitle: 'برای شروع، زبان نمایش مرکز لایسنس EDGE را مشخص کنید.',
       optionLabel: 'فارسی',
       optionHint: 'راست‌به‌چپ · فارسی',
-      footnote: 'هر زمان می‌توانید زبان را از بخش حساب تغییر دهید.',
+      footnote: 'هر زمان می‌توانید زبان را از فوتر پایین صفحه تغییر دهید.',
     },
     channelGate: {
       title: 'عضویت در کانال رسمی الزامی است',
@@ -784,7 +784,7 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
       subtitle: 'Select your preferred language for EDGE License Center.',
       optionLabel: 'English',
       optionHint: 'Left-to-Right · English',
-      footnote: 'You can change your language anytime in Account settings.',
+      footnote: 'You can change your language anytime in the footer.',
     },
     channelGate: {
       title: 'Official Channel Membership Required',

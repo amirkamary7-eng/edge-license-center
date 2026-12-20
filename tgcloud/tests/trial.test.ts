@@ -3091,13 +3091,21 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
   });
 
   describe('Phase 1.8.5.1.41 — Schema Metadata Isolation & SQLite Conflict Compatibility', () => {
-    it('exports strictly 16 table() definitions and zero non-table metadata exports from tgcloud/schema.js', () => {
+    it('exports strictly 26 table() definitions and zero non-table metadata exports from tgcloud/schema.js', () => {
       const exportKeys = Object.keys(schemaModule).sort();
-      expect(exportKeys).toHaveLength(16);
+      expect(exportKeys).toHaveLength(26);
       expect(exportKeys).toEqual(
         [
           'auditLogs',
+          'commercialIdempotency',
           'devices',
+          'entityFences',
+          'licenseHistory',
+          'licenses',
+          'orders',
+          'payments',
+          'plans',
+          'refunds',
           'requestNonces',
           'stgBackupAuto',
           'stgBackupChildren',
@@ -3110,6 +3118,8 @@ describe('Phase 1.7.1 Step 1 & Step 1.1 — Trial Uniqueness Policy, Replay, Con
           'stgProbeCas',
           'stgProbeControl',
           'stgProbeEvents',
+          'subscriptionOrderApplications',
+          'subscriptions',
           'trialActivations',
           'users',
         ].sort()

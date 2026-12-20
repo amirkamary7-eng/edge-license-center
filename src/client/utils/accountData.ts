@@ -367,3 +367,84 @@ export function getAuthoritativeFallbackPlans(): PlanRecord[] {
     updated_at: '',
   }));
 }
+
+export type AppConnectionState = 'CONNECTED' | 'NOT CONNECTED' | 'UNKNOWN';
+
+export type SubscriptionHeroState =
+  | 'ACTIVE PRO'
+  | 'ACTIVE TRIAL'
+  | 'NO ACTIVE SUBSCRIPTION'
+  | 'EXPIRED'
+  | 'GUEST'
+  | 'LOADING'
+  | 'ERROR';
+
+/**
+ * Strictly separates Telegram WebApp session from EDGE Android app connection.
+ * A Telegram session alone NEVER reports CONNECTED; only verified active device pairing does.
+ */
+export function deriveAppConnectionState(opts: {
+  authenticated: boolean;
+  loading: boolean;
+  error: boolean;
+  pairingLoaded: boolean;
+  activeDevicesCount: number;
+}): AppConnectionState {
+  if (!opts.authenticated || opts.loading || opts.error || !opts.pairingLoaded) {
+    return 'UNKNOWN';
+  }
+  return opts.activeDevicesCount > 0 ? 'CONNECTED' : 'NOT CONNECTED';
+}
+
+/**
+ * Strictly derives the Subscription Hero Card status from real backend state.
+ * Never fabricates ACTIVE PRO or ACTIVE TRIAL when data is absent, loading, or failed.
+ */
+export function deriveSubscriptionHeroState(opts: {
+  authenticated: boolean;
+  loading: boolean;
+  error: boolean;
+  summary: DerivedAccountSummary;
+  trialActive?: boolean;
+}): SubscriptionHeroState {
+  if (opts.loading) return 'LOADING';
+  if (opts.error) return 'ERROR';
+  if (!opts.authenticated) return 'GUEST';
+  if (opts.summary.tier === 'PRO' && opts.summary.state === 'active') {
+    return 'ACTIVE PRO';
+  }
+  if (opts.trialActive === true) {
+    return 'ACTIVE TRIAL';
+  }
+  if (opts.summary.state === 'expired') {
+    return 'EXPIRED';
+  }
+  return 'NO ACTIVE SUBSCRIPTION';
+}
+
+/**
+ * Determines whether a plan carries the authoritative BEST VALUE designation.
+ * Uses backend metadata when provided, falling back solely to frozen `FIXED_PLANS`.
+ */
+export function isPlanBestValue(plan: PlanRecord): boolean {
+  const withFlag = plan as PlanRecord & {
+    is_best_value?: boolean | number;
+    badge?: string;
+    badge_en?: string;
+  };
+  if (typeof withFlag.is_best_value === 'boolean') {
+    return withFlag.is_best_value;
+  }
+  if (typeof withFlag.is_best_value === 'number') {
+    return withFlag.is_best_value === 1;
+  }
+  if (typeof withFlag.badge_en === 'string') {
+    return withFlag.badge_en.trim().toLowerCase() === 'best value';
+  }
+  if (typeof withFlag.badge === 'string') {
+    return withFlag.badge.trim().toLowerCase() === 'best value';
+  }
+  const spec = FIXED_PLANS.find((item) => item.code === plan.code);
+  return spec?.badgeEn === 'Best Value';
+}
+

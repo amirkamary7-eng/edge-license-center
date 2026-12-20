@@ -1,19 +1,15 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { apiClient, type PublicConfigResponse } from './client/api';
-import { AccountSettingsView } from './client/components/AccountSettingsView';
-import { DevicesManagementView } from './client/components/DevicesManagementView';
-import { HomeDashboardView } from './client/components/HomeDashboardView';
 import {
-  AppShell,
   ChannelMembershipGateView,
   type ClientChannelGateState,
   LanguageOnboardingView,
-  SecondaryRouteShellView,
 } from './client/components/shell';
-import { SubscriptionCarouselView } from './client/components/SubscriptionCarouselView';
-import { SupportCenterView } from './client/components/SupportCenterView';
-import { SkeletonBlock, StateBlock } from './client/components/ui';
-import { TELEGRAM_BOT_USERNAME } from './shared/constants';
+import {
+  type ActivePortalModal,
+  SinglePagePortalView,
+} from './client/components/SinglePagePortalView';
+import { StateBlock } from './client/components/ui';
 import { getShellDictionary } from './client/i18n/dictionaries';
 import {
   applyDocumentLocale,
@@ -21,8 +17,7 @@ import {
   selectAndPersistLocale,
   type AppLocale,
 } from './client/i18n/locale';
-import type { SecondaryRoute } from './client/navigation/router';
-import { useNavigation } from './client/navigation/useNavigation';
+import { parseStartParam } from './client/navigation/router';
 import {
   detectTelegramRuntime,
   initTelegramWebApp,
@@ -32,67 +27,35 @@ import {
 import {
   applyDocumentTheme,
   readStoredThemeMode,
-  selectAndPersistTheme,
-  type ThemeMode,
 } from './client/theme/theme';
 import {
-  buildRecentActivity,
   countUnreadNotifications,
   deriveAccountSummary,
   getAuthoritativeFallbackPlans,
   persistAcknowledgedNotificationIds,
   readAcknowledgedNotificationIds,
 } from './client/utils/accountData';
+import { TELEGRAM_BOT_USERNAME } from './shared/constants';
 import type {
   AuthSessionResponse,
   DeviceRecord,
   LicenseRecord,
   NotificationRecord,
   OrderRecord,
-  PaymentRecord,
   SubscriptionRecord,
   SupportTicketRecord,
 } from './shared/types';
-
-function resolveSecondaryTitle(
-  route: SecondaryRoute,
-  t: ReturnType<typeof getShellDictionary>
-): string {
-  switch (route.id) {
-    case 'orders':
-      return t.routes.orders;
-    case 'checkout':
-      return t.routes.checkout;
-    case 'device_detail':
-      return t.routes.deviceDetail;
-    case 'ticket_create':
-      return t.routes.ticketCreate;
-    case 'ticket_detail':
-      return t.routes.ticketDetail;
-    case 'trial_handoff':
-      return t.routes.trialHandoff;
-    case 'account_pairing':
-      return t.routes.accountPairing;
-    case 'notifications':
-      return t.routes.notifications;
-    case 'settings':
-      return t.routes.settings;
-    case 'owner':
-      return t.routes.owner;
-  }
-}
 
 export interface AppProps {
   runtimeOverride?: TelegramRuntimeSnapshot;
 }
 
 export default function App({ runtimeOverride }: AppProps) {
-  // First-launch requirement (Phase 1.8.3.1):
-  // `null` means no valid stored locale exists -> render explicit English / فارسی selector.
+  // First-launch requirement: `null` means no valid stored locale exists -> show explicit FA / EN selector.
   const [selectedLocale, setSelectedLocale] = useState<AppLocale | null>(() =>
     readStoredLocale()
   );
-  const [themeMode, setThemeMode] = useState<ThemeMode>(() => readStoredThemeMode());
+  const [themeMode] = useState(() => readStoredThemeMode());
   const [isOffline, setIsOffline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine === false : false
   );
@@ -102,13 +65,16 @@ export default function App({ runtimeOverride }: AppProps) {
 
   // Real backend workspace records (zero fabrication)
   const [publicConfig, setPublicConfig] = useState<PublicConfigResponse | null>(null);
+  const [catalogSource, setCatalogSource] = useState<'backend' | 'fallback' | 'error'>('fallback');
   const [orders, setOrders] = useState<OrderRecord[]>([]);
-  const [payments, setPayments] = useState<PaymentRecord[]>([]);
   const [licenses, setLicenses] = useState<Array<LicenseRecord & { devices: DeviceRecord[] }>>([]);
   const [subscriptions, setSubscriptions] = useState<SubscriptionRecord[]>([]);
   const [tickets, setTickets] = useState<SupportTicketRecord[]>([]);
   const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
   const [notificationsError, setNotificationsError] = useState<boolean>(false);
+  const [notificationsLoaded, setNotificationsLoaded] = useState<boolean>(false);
+  const [workspaceDataError, setWorkspaceDataError] = useState<boolean>(false);
+  const [pairingLoaded, setPairingLoaded] = useState<boolean>(false);
   const [acknowledgedNotificationIds, setAcknowledgedNotificationIds] = useState<number[]>(() =>
     readAcknowledgedNotificationIds()
   );
@@ -118,6 +84,7 @@ export default function App({ runtimeOverride }: AppProps) {
     () => runtimeOverride ?? detectTelegramRuntime(),
     [runtimeOverride]
   );
+
   const [gateStatus, setGateStatus] = useState<ClientChannelGateState>(() =>
     runtime.hasInitData ? 'checking' : 'verified_member'
   );
@@ -126,19 +93,14 @@ export default function App({ runtimeOverride }: AppProps) {
     'none'
   );
 
-  const {
-    activeTab,
-    activeSecondary,
-    canGoBack,
-    selectTab,
-    pushRoute,
-    goBack,
-  } = useNavigation({
-    initialStartParam: runtime.startParam,
-    backButtonDisabled:
-      selectedLocale === null ||
-      (runtime.hasInitData && gateStatus !== 'verified_member'),
-  });
+  // Deep-link initial modal (strictly preserves Trial handoff namespace isolation)
+  const initialModal = useMemo<ActivePortalModal>(() => {
+    const intent = parseStartParam(runtime.startParam);
+    if (intent.namespace === 'trial') {
+      return { kind: 'trial_handoff', token: intent.token };
+    }
+    return null;
+  }, [runtime.startParam]);
 
   // Apply lang + RTL/LTR direction whenever a valid locale is active
   useEffect(() => {
@@ -147,7 +109,7 @@ export default function App({ runtimeOverride }: AppProps) {
     }
   }, [selectedLocale]);
 
-  // Apply Dark / Light / System theme & listen to system color scheme changes
+  // Apply theme preference (defaults to luxury dark surface tokens)
   useEffect(() => {
     applyDocumentTheme(themeMode);
     if (themeMode !== 'system' || typeof window === 'undefined' || !window.matchMedia) {
@@ -183,60 +145,81 @@ export default function App({ runtimeOverride }: AppProps) {
       const configPromise = apiClient.getPublicConfig();
 
       if (!hasAuthenticatedSession) {
-        const cfg = await configPromise.catch(() => null);
-        if (cfg) setPublicConfig(cfg);
+        try {
+          const cfg = await configPromise;
+          setPublicConfig(cfg);
+          setCatalogSource(cfg.plans?.length ? 'backend' : 'fallback');
+        } catch {
+          setCatalogSource('error');
+        }
         setOrders([]);
-        setPayments([]);
         setLicenses([]);
         setSubscriptions([]);
         setTickets([]);
         setNotifications([]);
         setNotificationsError(false);
+        setNotificationsLoaded(false);
+        setWorkspaceDataError(false);
+        setPairingLoaded(false);
         return;
       }
 
-      const [cfgRes, ordRes, payRes, licRes, tktRes, noteRes] = await Promise.allSettled([
+      const [cfgRes, ordRes, licRes, tktRes, noteRes] = await Promise.allSettled([
         configPromise,
         apiClient.listOrders(),
-        apiClient.listPayments(),
         apiClient.listLicenses(),
         apiClient.listTickets(),
         apiClient.listNotifications(),
       ]);
 
-      if (cfgRes.status === 'fulfilled') setPublicConfig(cfgRes.value);
+      if (cfgRes.status === 'fulfilled') {
+        setPublicConfig(cfgRes.value);
+        setCatalogSource(cfgRes.value.plans?.length ? 'backend' : 'fallback');
+      } else {
+        setCatalogSource('error');
+      }
 
-      const rejectedReasons = [ordRes, payRes, licRes, tktRes, noteRes]
+      const rejectedReasons = [ordRes, licRes, tktRes, noteRes]
         .filter((r): r is PromiseRejectedResult => r.status === 'rejected')
         .map((r) => (r.reason as { code?: string } | undefined)?.code);
 
       if (rejectedReasons.includes('CHANNEL_MEMBERSHIP_REQUIRED')) {
         setGateStatus('not_member');
         setOrders([]);
-        setPayments([]);
         setLicenses([]);
         setSubscriptions([]);
         setTickets([]);
         setNotifications([]);
+        setNotificationsLoaded(false);
+        setPairingLoaded(false);
+        setWorkspaceDataError(false);
         return;
       }
       if (rejectedReasons.includes('CHANNEL_VERIFICATION_UNAVAILABLE')) {
         setGateStatus('verification_unavailable');
+        setPairingLoaded(false);
+        setNotificationsLoaded(false);
         return;
       }
 
       if (ordRes.status === 'fulfilled') setOrders(ordRes.value.orders);
-      if (payRes.status === 'fulfilled') setPayments(payRes.value.payments);
       if (licRes.status === 'fulfilled') {
         setLicenses(licRes.value.licenses);
         setSubscriptions(licRes.value.subscriptions);
+        setPairingLoaded(true);
+        setWorkspaceDataError(false);
+      } else {
+        setPairingLoaded(false);
+        setWorkspaceDataError(true);
       }
       if (tktRes.status === 'fulfilled') setTickets(tktRes.value.tickets);
       if (noteRes.status === 'fulfilled') {
         setNotifications(noteRes.value.notifications);
         setNotificationsError(false);
+        setNotificationsLoaded(true);
       } else {
         setNotificationsError(true);
+        setNotificationsLoaded(false);
       }
     } finally {
       setLoadingWorkspace(false);
@@ -326,12 +309,6 @@ export default function App({ runtimeOverride }: AppProps) {
     setSelectedLocale(next);
   }, []);
 
-  const handleThemeChange = useCallback((next: ThemeMode) => {
-    triggerHaptic('selection');
-    selectAndPersistTheme(next);
-    setThemeMode(next);
-  }, []);
-
   const handleAcknowledgeOne = useCallback((id: number) => {
     setAcknowledgedNotificationIds((prev) => {
       if (prev.includes(id)) return prev;
@@ -365,30 +342,19 @@ export default function App({ runtimeOverride }: AppProps) {
     [subscriptions, licenses, orders, plans]
   );
 
-  const recentActivity = useMemo(
-    () =>
-      buildRecentActivity({
-        orders,
-        payments,
-        subscriptions,
-        licenses,
-        tickets,
-        notifications,
-        limit: 6,
-      }),
-    [orders, payments, subscriptions, licenses, tickets, notifications]
-  );
-
   const unreadNotificationsCount = useMemo(
-    () => countUnreadNotifications(notifications, acknowledgedNotificationIds),
-    [notifications, acknowledgedNotificationIds]
+    () =>
+      session?.authenticated && notificationsLoaded && !notificationsError
+        ? countUnreadNotifications(notifications, acknowledgedNotificationIds)
+        : 0,
+    [session, notificationsLoaded, notificationsError, notifications, acknowledgedNotificationIds]
   );
 
-  // Server-authoritative fail-closed checks BEFORE onboarding, deep links, Trial, Pairing, or AppShell
+  // Server-authoritative fail-closed checks BEFORE onboarding, deep links, Trial, or Portal
   if (runtime.hasInitData && isOffline && !session) {
     const offlineDict = getShellDictionary(selectedLocale ?? 'fa');
     return (
-      <div className="edge-viewport bg-[#F5F7FB] dark:bg-[#03060B] px-5 py-10 flex items-center justify-center">
+      <div className="edge-viewport edge-portal-canvas px-5 py-10 flex items-center justify-center">
         <div className="w-full max-w-md">
           <StateBlock
             kind="offline"
@@ -405,7 +371,7 @@ export default function App({ runtimeOverride }: AppProps) {
   if (runtime.hasInitData && sessionError) {
     const errDict = getShellDictionary(selectedLocale ?? 'fa');
     return (
-      <div className="edge-viewport bg-[#F5F7FB] dark:bg-[#03060B] px-5 py-10 flex items-center justify-center">
+      <div className="edge-viewport edge-portal-canvas px-5 py-10 flex items-center justify-center">
         <div className="w-full max-w-md">
           <StateBlock
             kind="error"
@@ -441,7 +407,7 @@ export default function App({ runtimeOverride }: AppProps) {
     return (
       <div
         data-testid="telegram-only-lock"
-        className="edge-viewport bg-[#F5F7FB] dark:bg-[#03060B] px-5 py-10 flex items-center justify-center"
+        className="edge-viewport edge-portal-canvas px-5 py-10 flex items-center justify-center"
       >
         <div className="w-full max-w-md">
           <StateBlock
@@ -453,7 +419,7 @@ export default function App({ runtimeOverride }: AppProps) {
                 href={`https://t.me/${TELEGRAM_BOT_USERNAME}`}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center justify-center gap-2 min-h-[44px] px-5 py-2.5 rounded-xl text-sm font-semibold bg-[var(--edge-gold)] text-[#03060B] hover:brightness-110 transition-[filter,transform] active:scale-[0.98]"
+                className="inline-flex items-center justify-center gap-2 min-h-[44px] px-5 py-2.5 rounded-xl text-sm font-semibold bg-[#D4AF37] text-[#03060B] hover:brightness-110 transition-[filter,transform] active:scale-[0.98]"
               >
                 {lockDict.common.openInTelegram}
               </a>
@@ -478,198 +444,35 @@ export default function App({ runtimeOverride }: AppProps) {
     );
   }
 
-  const locale: AppLocale = selectedLocale;
-  const t = getShellDictionary(locale);
-
-  const headerTitle = activeSecondary
-    ? resolveSecondaryTitle(activeSecondary, t)
-    : activeTab === 'home'
-      ? t.brand.name
-      : t.tabs[activeTab];
-
-  const userAvatar = session
-    ? {
-        displayName: session.user.first_name,
-        username: session.user.username,
-        photoUrl: runtime.displayUserHint.photoUrl,
-      }
-    : runtime.isTelegram && runtime.displayUserHint.firstName
-      ? {
-          displayName: runtime.displayUserHint.firstName,
-          username: runtime.displayUserHint.username,
-          photoUrl: runtime.displayUserHint.photoUrl,
-        }
-      : null;
-
-  const transitionKey = activeSecondary
-    ? `secondary:${activeSecondary.id}`
-    : `tab:${activeTab}`;
-
-  const hideBottomNav = Boolean(activeSecondary);
-
-  const handleRefreshAuthenticated = () =>
-    refreshWorkspaceData(Boolean(session?.authenticated));
-
-  const renderContent = () => {
-    if (isOffline && !session && runtime.hasInitData) {
-      return (
-        <StateBlock
-          kind="offline"
-          title={t.common.offlineTitle}
-          description={t.common.offlineDescription}
-          actionLabel={t.common.retry}
-          onAction={() => void hydrateSession()}
-        />
-      );
-    }
-
-    if (loadingSession) {
-      return (
-        <div className="space-y-4" aria-label={t.common.loading}>
-          <SkeletonBlock variant="hero" />
-          <SkeletonBlock variant="card" count={2} />
-        </div>
-      );
-    }
-
-    if (sessionError && runtime.hasInitData) {
-      return (
-        <StateBlock
-          kind="error"
-          title={t.common.errorTitle}
-          description={t.common.errorDescription}
-          actionLabel={t.common.retry}
-          onAction={() => void hydrateSession()}
-        />
-      );
-    }
-
-    if (activeSecondary) {
-      return (
-        <SecondaryRouteShellView
-          route={activeSecondary}
-          locale={locale}
-          session={session}
-          runtime={runtime}
-          isOffline={isOffline}
-          themeMode={themeMode}
-          config={publicConfig}
-          orders={orders}
-          payments={payments}
-          tickets={tickets}
-          notifications={notifications}
-          acknowledgedNotificationIds={acknowledgedNotificationIds}
-          notificationsError={notificationsError}
-          onLocaleChange={handleLocaleChange}
-          onThemeChange={handleThemeChange}
-          onAcknowledgeNotification={handleAcknowledgeOne}
-          onAcknowledgeAllNotifications={handleAcknowledgeAll}
-          onRecheckChannelMembership={handleVerifyMembership}
-          onRefreshData={handleRefreshAuthenticated}
-          onSelectTab={selectTab}
-          onPushRoute={pushRoute}
-          onGoBack={goBack}
-        />
-      );
-    }
-
-    switch (activeTab) {
-      case 'home':
-        return (
-          <HomeDashboardView
-            locale={locale}
-            session={session}
-            runtime={runtime}
-            summary={summary}
-            recentActivity={recentActivity}
-            unreadNotificationsCount={unreadNotificationsCount}
-            onSelectTab={selectTab}
-            onPushRoute={pushRoute}
-          />
-        );
-      case 'subscription':
-        return (
-          <SubscriptionCarouselView
-            locale={locale}
-            session={session}
-            config={publicConfig}
-            plans={plans}
-            orders={orders}
-            summary={summary}
-            onRefreshData={handleRefreshAuthenticated}
-            onPushRoute={pushRoute}
-          />
-        );
-      case 'devices':
-        return (
-          <DevicesManagementView
-            locale={locale}
-            session={session}
-            summary={summary}
-            loading={loadingWorkspace}
-            onRefreshData={handleRefreshAuthenticated}
-            onPushRoute={pushRoute}
-          />
-        );
-      case 'support':
-        return (
-          <SupportCenterView
-            locale={locale}
-            session={session}
-            tickets={tickets}
-            orders={orders}
-            onRefreshData={handleRefreshAuthenticated}
-          />
-        );
-      case 'account':
-        return (
-          <AccountSettingsView
-            locale={locale}
-            themeMode={themeMode}
-            session={session}
-            runtime={runtime}
-            summary={summary}
-            onPushRoute={pushRoute}
-          />
-        );
-    }
-  };
-
   return (
-    <AppShell
-      header={{
-        title: headerTitle,
-        isBrandHeader: !activeSecondary && activeTab === 'home',
-        canGoBack,
-        backLabel: t.common.back,
-        onBack: goBack,
-        userAvatar,
-        connectionStatus:
-          !activeSecondary && activeTab === 'home'
-            ? {
-                connected: summary.isAppConnected,
-                label: summary.isAppConnected
-                  ? t.common.connectedStatus
-                  : t.common.guestStatus,
-              }
-            : null,
-        unreadNotificationsCount,
-        notificationsLabel: t.routes.notifications,
-        onOpenNotifications: !activeSecondary
-          ? () => pushRoute({ id: 'notifications' })
-          : undefined,
-      }}
-      activeTab={activeTab}
-      onSelectTab={selectTab}
-      tabLabels={t.navTabs}
-      hideBottomNav={hideBottomNav}
-      transitionKey={transitionKey}
-      browserDevNotice={
-        runtime.mode === 'browser_development' ? t.common.browserDevNotice : null
-      }
-      offlineBannerText={isOffline ? t.common.offlineTitle : null}
-    >
-      {renderContent()}
-    </AppShell>
+    <SinglePagePortalView
+      locale={selectedLocale}
+      onLocaleChange={handleLocaleChange}
+      session={session}
+      runtime={runtime}
+      isOffline={isOffline}
+      loadingSession={loadingSession}
+      loadingWorkspace={loadingWorkspace}
+      sessionError={sessionError}
+      workspaceDataError={workspaceDataError}
+      pairingLoaded={pairingLoaded}
+      config={publicConfig}
+      catalogSource={catalogSource}
+      plans={plans}
+      orders={orders}
+      tickets={tickets}
+      notifications={notifications}
+      acknowledgedNotificationIds={acknowledgedNotificationIds}
+      notificationsError={notificationsError}
+      notificationsLoaded={notificationsLoaded}
+      summary={summary}
+      initialModal={initialModal}
+      onRetrySession={hydrateSession}
+      onRefreshData={() => refreshWorkspaceData(Boolean(session?.authenticated))}
+      onRecheckChannelMembership={handleVerifyMembership}
+      onAcknowledgeNotification={handleAcknowledgeOne}
+      onAcknowledgeAllNotifications={handleAcknowledgeAll}
+      unreadNotificationsCount={unreadNotificationsCount}
+    />
   );
 }

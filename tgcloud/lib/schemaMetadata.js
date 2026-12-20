@@ -18,6 +18,16 @@ import {
   stgBackupParents,
   stgBackupChildren,
   stgBackupAuto,
+  plans,
+  orders,
+  payments,
+  subscriptions,
+  licenses,
+  licenseHistory,
+  commercialIdempotency,
+  subscriptionOrderApplications,
+  entityFences,
+  refunds,
 } from '../schema.js';
 
 /**
@@ -121,5 +131,145 @@ export const SYNTHETIC_FOREIGN_KEYS = Object.freeze([
     childColumn: 'parent_id',
     parentTable: 'stg_backup_parents',
     parentColumn: 'id',
+  },
+]);
+
+// ============================================================================
+// Phase 57.2.2 — Canonical Commercial Schema Metadata & Foreign-Key Manifest
+// Kept strictly outside `tgcloud/schema.js` so `schema.js` exports only `table()`.
+// ============================================================================
+
+export const COMMERCIAL_SCHEMA_VERSION = 'phase-57.2.2-commercial-10t-v1';
+
+export const COMMERCIAL_TABLES = Object.freeze([
+  plans,
+  orders,
+  payments,
+  subscriptions,
+  licenses,
+  licenseHistory,
+  commercialIdempotency,
+  subscriptionOrderApplications,
+  entityFences,
+  refunds,
+]);
+
+export const COMMERCIAL_TABLE_NAMES = Object.freeze([
+  'plans',
+  'orders',
+  'payments',
+  'subscriptions',
+  'licenses',
+  'license_history',
+  'commercial_idempotency',
+  'subscription_order_applications',
+  'entity_fences',
+  'refunds',
+]);
+
+export const COMMERCIAL_FOREIGN_KEYS = Object.freeze([
+  {
+    childTable: 'orders',
+    childColumn: 'user_id',
+    parentTable: 'users',
+    parentColumn: 'id',
+    onDelete: 'RESTRICT',
+    onUpdate: 'RESTRICT',
+  },
+  {
+    childTable: 'orders',
+    childColumn: 'plan_id',
+    parentTable: 'plans',
+    parentColumn: 'id',
+    onDelete: 'RESTRICT',
+    onUpdate: 'RESTRICT',
+  },
+  {
+    childTable: 'payments',
+    childColumn: 'order_id',
+    parentTable: 'orders',
+    parentColumn: 'id',
+    onDelete: 'RESTRICT',
+    onUpdate: 'RESTRICT',
+  },
+  {
+    childTable: 'payments',
+    childColumn: 'user_id',
+    parentTable: 'users',
+    parentColumn: 'id',
+    onDelete: 'RESTRICT',
+    onUpdate: 'RESTRICT',
+  },
+  {
+    childTable: 'subscriptions',
+    childColumn: 'user_id',
+    parentTable: 'users',
+    parentColumn: 'id',
+    onDelete: 'RESTRICT',
+    onUpdate: 'RESTRICT',
+  },
+  {
+    childTable: 'subscriptions',
+    childColumn: 'plan_id',
+    parentTable: 'plans',
+    parentColumn: 'id',
+    onDelete: 'RESTRICT',
+    onUpdate: 'RESTRICT',
+  },
+  {
+    childTable: 'subscriptions',
+    childColumn: 'order_id',
+    parentTable: 'orders',
+    parentColumn: 'id',
+    onDelete: 'RESTRICT',
+    onUpdate: 'RESTRICT',
+  },
+  {
+    childTable: 'licenses',
+    childColumn: 'subscription_id',
+    parentTable: 'subscriptions',
+    parentColumn: 'id',
+    onDelete: 'RESTRICT',
+    onUpdate: 'RESTRICT',
+  },
+  {
+    childTable: 'licenses',
+    childColumn: 'user_id',
+    parentTable: 'users',
+    parentColumn: 'id',
+    onDelete: 'RESTRICT',
+    onUpdate: 'RESTRICT',
+  },
+  {
+    childTable: 'license_history',
+    childColumn: 'license_id',
+    parentTable: 'licenses',
+    parentColumn: 'id',
+    onDelete: 'RESTRICT',
+    onUpdate: 'RESTRICT',
+  },
+  {
+    childTable: 'subscription_order_applications',
+    childColumn: 'subscription_id',
+    parentTable: 'subscriptions',
+    parentColumn: 'id',
+    onDelete: 'RESTRICT',
+    onUpdate: 'RESTRICT',
+  },
+  {
+    childTable: 'refunds',
+    childColumn: 'user_id',
+    parentTable: 'users',
+    parentColumn: 'id',
+    onDelete: 'RESTRICT',
+    onUpdate: 'RESTRICT',
+  },
+  {
+    childTable: 'refunds',
+    childColumn: 'payment_id',
+    parentTable: 'payments',
+    parentColumn: 'id',
+    onDelete: 'RESTRICT',
+    onUpdate: 'RESTRICT',
   },
 ]);

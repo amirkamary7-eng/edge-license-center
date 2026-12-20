@@ -210,8 +210,9 @@ describe('Phase 1.8.3.1 — First-Launch Language Selection Acceptance Criteria'
 
       const appHtml = renderToStaticMarkup(React.createElement(App));
       expect(appHtml).not.toContain('data-testid="language-onboarding"');
-      expect(appHtml).toContain('data-tab="home"');
-      expect(appHtml).toContain('Welcome to EDGE License Center');
+      expect(appHtml).toContain('data-testid="single-page-portal"');
+      expect(appHtml).not.toContain('data-testid="floating-glass-bottom-nav"');
+      expect(appHtml).not.toContain('data-tab="home"');
     } finally {
       if (origWindow === undefined) {
         delete (globalThis as { window?: unknown }).window;
