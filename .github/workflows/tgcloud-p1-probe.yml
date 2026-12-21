@@ -1,0 +1,427 @@
+name: Isolated P1 Cloud Runtime Probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tgcloud-p1-probe
+  cancel-in-progress: false
+
+jobs:
+  run-p1-probe:
+    name: Run Isolated P1 Crypto Digest Probe
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: tgcloud-p1-probe
+    timeout-minutes: 5
+
+    steps:
+      - name: Enforce main branch ref guard
+        shell: bash
+        run: |
+          set +x
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+            echo "[STOP] Workflow may only execute on refs/heads/main."
+            exit 1
+          fi
+          echo "[ok] Branch guard passed (refs/heads/main)."
+
+      - name: Checkout repository (pinned SHA, no persisted credentials)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify Node.js runtime and install exact pinned @tgcloud/cli@0.3.0
+        shell: bash
+        run: |
+          set +x
+          set -euo pipefail
+          NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
+          if [[ "$NODE_MAJOR" -lt 18 ]]; then
+            echo "[STOP] Node.js >= 18 is required (found v$(node -p 'process.versions.node'))."
+            exit 1
+          fi
+          echo "[ok] Node.js major version: ${NODE_MAJOR}"
+
+          # Verify lockfile pins exact @tgcloud/cli 0.3.0 before installing
+          LOCK_VER="$(node -p 'JSON.parse(require("fs").readFileSync("package-lock.json","utf8")).packages?.["node_modules/@tgcloud/cli"]?.version || ""')"
+          if [[ "$LOCK_VER" != "0.3.0" ]]; then
+            echo "[STOP] Expected @tgcloud/cli 0.3.0 in package-lock.json."
+            exit 1
+          fi
+
+          # Zero lifecycle scripts, zero cache, zero npx
+          npm ci --ignore-scripts --no-audit --no-fund
+
+          CLI_BIN="${GITHUB_WORKSPACE}/node_modules/@tgcloud/cli/bin/tgcloud.js"
+          test -f "$CLI_BIN"
+          CLI_VER="$(node "$CLI_BIN" --version)"
+          if [[ "$CLI_VER" != "0.3.0" ]]; then
+            echo "[STOP] Expected installed @tgcloud/cli version 0.3.0."
+            exit 1
+          fi
+          echo "[ok] Installed CLI verified: @tgcloud/cli@${CLI_VER}"
+
+      - name: Build and verify isolated two-file project outside workspace
+        id: isolate
+        shell: bash
+        run: |
+          set +x
+          set -euo pipefail
+
+          EXP_PROBE="22502d9b152a0f3d176eb10025a70a163018181dd4f2c898ef4df003de98ae4a"
+          EXP_WRAP="4e6f7f06a82bb76439c1476fea4ce1f08f72ded1ab5970a879440316ea1cb04d"
+          SRC_PROBE="${GITHUB_WORKSPACE}/tgcloud/lib/probes/probeP1CryptoDigest.js"
+          SRC_WRAP="${GITHUB_WORKSPACE}/tgcloud/tasks/tmpNonStorageP1Digest.js"
+
+          test -f "$SRC_PROBE" || { echo "[STOP] Missing P1 library file."; exit 1; }
+          test -f "$SRC_WRAP"  || { echo "[STOP] Missing P1 wrapper file."; exit 1; }
+
+          ACTUAL_SRC_PROBE="$(sha256sum "$SRC_PROBE" | awk '{print $1}')"
+          ACTUAL_SRC_WRAP="$(sha256sum "$SRC_WRAP" | awk '{print $1}')"
+          [[ "$ACTUAL_SRC_PROBE" == "$EXP_PROBE" ]] || { echo "[STOP] Source P1 library SHA-256 mismatch."; exit 1; }
+          [[ "$ACTUAL_SRC_WRAP"  == "$EXP_WRAP"  ]] || { echo "[STOP] Source P1 wrapper SHA-256 mismatch."; exit 1; }
+
+          # Create isolated temp project strictly outside $GITHUB_WORKSPACE
+          TMP_DIR="$(mktemp -d "${RUNNER_TEMP}/tgcloud-min-p1-XXXXXX")"
+          mkdir -p "$TMP_DIR/tgcloud/lib/probes" "$TMP_DIR/tgcloud/tasks"
+          cp -- "$SRC_PROBE" "$TMP_DIR/tgcloud/lib/probes/probeP1CryptoDigest.js"
+          cp -- "$SRC_WRAP"  "$TMP_DIR/tgcloud/tasks/tmpNonStorageP1Digest.js"
+
+          # Re-verify copied bytes and exact path containment
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import path from "node:path";
+            import crypto from "node:crypto";
+            import { pathToFileURL } from "node:url";
+
+            const workspace = path.resolve(process.env.GITHUB_WORKSPACE);
+            const tmpDir = path.resolve(process.argv[1]);
+            const expProbe = process.argv[2];
+            const expWrap = process.argv[3];
+
+            if (tmpDir === workspace || tmpDir.startsWith(workspace + path.sep)) {
+              console.error("[STOP] Temporary project must be outside GITHUB_WORKSPACE.");
+              process.exit(1);
+            }
+
+            const allFiles = [];
+            function walk(dir) {
+              for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, ent.name);
+                if (ent.isDirectory()) walk(full);
+                else if (ent.isFile()) allFiles.push(path.relative(tmpDir, full).split(path.sep).join("/"));
+              }
+            }
+            walk(tmpDir);
+            allFiles.sort();
+
+            const expectedFiles = [
+              "tgcloud/lib/probes/probeP1CryptoDigest.js",
+              "tgcloud/tasks/tmpNonStorageP1Digest.js",
+            ];
+            if (allFiles.length !== 2 || JSON.stringify(allFiles) !== JSON.stringify(expectedFiles)) {
+              console.error("[STOP] Unexpected file manifest in temporary project.");
+              process.exit(1);
+            }
+
+            const sha = (rel) => crypto.createHash("sha256").update(fs.readFileSync(path.join(tmpDir, rel))).digest("hex");
+            if (sha(expectedFiles[0]) !== expProbe || sha(expectedFiles[1]) !== expWrap) {
+              console.error("[STOP] Copied file SHA-256 mismatch.");
+              process.exit(1);
+            }
+
+            // Confirm wrapper imports only the approved P1 library and resolves locally
+            const wrapSrc = fs.readFileSync(path.join(tmpDir, expectedFiles[1]), "utf8");
+            const imports = [...wrapSrc.matchAll(/^\s*import\s+.*$/gm)].map((m) => m[0].trim());
+            if (imports.length !== 1 || imports[0] !== "import { runProbeP1CryptoDigest } from '\''../lib/probes/probeP1CryptoDigest.js'\'';") {
+              console.error("[STOP] Wrapper import contract violated.");
+              process.exit(1);
+            }
+            const probeSrc = fs.readFileSync(path.join(tmpDir, expectedFiles[0]), "utf8");
+            const probeImports = [...probeSrc.matchAll(/^\s*import\s+.*$/gm)];
+            if (probeImports.length !== 0) {
+              console.error("[STOP] P1 library must have zero imports.");
+              process.exit(1);
+            }
+
+            const mod = await import(pathToFileURL(path.join(tmpDir, expectedFiles[1])).href);
+            if (typeof mod.default !== "function") {
+              console.error("[STOP] Wrapper default export is missing.");
+              process.exit(1);
+            }
+            console.log("[ok] Isolated two-file manifest, hashes, and import resolution verified.");
+          ' "$TMP_DIR" "$EXP_PROBE" "$EXP_WRAP"
+
+          # Verify real @tgcloud/cli@0.3.0 scanner with cwd=$TMP_DIR finds exact 2 files and 0 strays
+          (
+            cd "$TMP_DIR"
+            node --input-type=module -e '
+              import path from "node:path";
+              import { pathToFileURL } from "node:url";
+
+              const cliRoot = path.join(path.resolve(process.env.GITHUB_WORKSPACE || ""), "node_modules", "@tgcloud", "cli", "src", "core");
+              const { scanFiles, findStrayFiles } = await import(pathToFileURL(path.join(cliRoot, "scanner.js")).href);
+              const { pathToModule } = await import(pathToFileURL(path.join(cliRoot, "snapshot.js")).href);
+              const { runnableDirs } = await import(pathToFileURL(path.join(cliRoot, "project-layout.js")).href);
+
+              const files = scanFiles().sort();
+              const strays = findStrayFiles();
+              const expected = [
+                "lib/probes/probeP1CryptoDigest.js",
+                "tasks/tmpNonStorageP1Digest.js",
+              ];
+              if (files.length !== 2 || JSON.stringify(files) !== JSON.stringify(expected) || strays.length !== 0) {
+                console.error("[STOP] Real CLI scanner manifest mismatch.");
+                process.exit(1);
+              }
+              const targetMod = pathToModule("tasks/tmpNonStorageP1Digest.js");
+              if (!runnableDirs().includes("tasks") || targetMod !== "tasks/tmpNonStorageP1Digest") {
+                console.error("[STOP] Target task module validation failed.");
+                process.exit(1);
+              }
+              console.log("[ok] CLI scanner verified exact 2 files, 0 strays, target=tasks/tmpNonStorageP1Digest.");
+            '
+          )
+
+          echo "tmp_dir=${TMP_DIR}" >> "$GITHUB_OUTPUT"
+
+      - name: Execute isolated P1 probe (single run, sanitized output)
+        shell: bash
+        env:
+          TGCLOUD_TOKEN: ${{ secrets.TGCLOUD_TOKEN }}
+          TGCLOUD_EXPECTED_APP_ID: ${{ vars.TGCLOUD_EXPECTED_APP_ID }}
+          ISOLATED_TMP_DIR: ${{ steps.isolate.outputs.tmp_dir }}
+        run: |
+          set +x
+          set -euo pipefail
+
+          cleanup() {
+            local rc=$?
+            set +x
+            unset TGCLOUD_TOKEN TGCLOUD_EXPECTED_APP_ID ISOLATED_TMP_DIR || true
+            if [[ -n "${TMP_CLEAN_TARGET:-}" && -d "$TMP_CLEAN_TARGET" ]]; then
+              rm -rf "$TMP_CLEAN_TARGET"
+            fi
+            exit "$rc"
+          }
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          trap cleanup EXIT
+
+          TMP_CLEAN_TARGET="${ISOLATED_TMP_DIR:-}"
+          unset TGCLOUD_DEBUG TG_CLOUD_API_URL TGCLOUD_BETA
+
+          # Strict silent execution: validate prefix, re-check 2-file manifest, run once with allowlisted env, print sanitized summary ONLY
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import path from "node:path";
+            import crypto from "node:crypto";
+            import { spawnSync } from "node:child_process";
+            import { pathToFileURL } from "node:url";
+
+            try {
+              const workspace = path.resolve(process.env.GITHUB_WORKSPACE || "");
+              const runnerTemp = path.resolve(process.env.RUNNER_TEMP || "");
+              const tmpDir = path.resolve(process.env.ISOLATED_TMP_DIR || "");
+              const cliBin = path.join(workspace, "node_modules", "@tgcloud", "cli", "bin", "tgcloud.js");
+              const expectedAppId = process.env.TGCLOUD_EXPECTED_APP_ID || "";
+              const token = process.env.TGCLOUD_TOKEN || "";
+
+              // Defense-in-depth containment check
+              if (!tmpDir || !runnerTemp || !tmpDir.startsWith(runnerTemp + path.sep) || tmpDir === workspace || tmpDir.startsWith(workspace + path.sep)) {
+                console.error("[STOP] Invalid isolated project directory.");
+                process.exit(1);
+              }
+
+              // Fail-closed identity validation (never print either value)
+              if (!/^app[0-9]+$/.test(expectedAppId)) {
+                console.error("[STOP] TGCLOUD_EXPECTED_APP_ID is missing or invalid format.");
+                process.exit(1);
+              }
+              if (!/^app[0-9]+:[A-Za-z0-9_-]+$/.test(token)) {
+                console.error("[STOP] TGCLOUD_TOKEN is missing or invalid format.");
+                process.exit(1);
+              }
+              const tokenPrefix = token.slice(0, token.indexOf(":"));
+              if (tokenPrefix.length !== expectedAppId.length ||
+                  !crypto.timingSafeEqual(Buffer.from(tokenPrefix, "utf8"), Buffer.from(expectedAppId, "utf8"))) {
+                console.error("[STOP] Token App ID prefix does not match expected App ID.");
+                process.exit(1);
+              }
+              console.log("[ok] Fail-closed format and App ID prefix check passed (values redacted).");
+
+              // Defense-in-depth 2-file hash verification before invoking CLI
+              const expectedHashes = {
+                "tgcloud/lib/probes/probeP1CryptoDigest.js": "22502d9b152a0f3d176eb10025a70a163018181dd4f2c898ef4df003de98ae4a",
+                "tgcloud/tasks/tmpNonStorageP1Digest.js": "4e6f7f06a82bb76439c1476fea4ce1f08f72ded1ab5970a879440316ea1cb04d",
+              };
+              const found = [];
+              (function walk(dir) {
+                for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+                  const full = path.join(dir, ent.name);
+                  if (ent.isDirectory()) walk(full);
+                  else if (ent.isFile()) found.push(path.relative(tmpDir, full).split(path.sep).join("/"));
+                }
+              })(tmpDir);
+              found.sort();
+              if (found.length !== 2 || JSON.stringify(found) !== JSON.stringify(Object.keys(expectedHashes).sort())) {
+                console.error("[STOP] Isolated directory manifest changed unexpectedly.");
+                process.exit(1);
+              }
+              for (const [rel, exp] of Object.entries(expectedHashes)) {
+                const act = crypto.createHash("sha256").update(fs.readFileSync(path.join(tmpDir, rel))).digest("hex");
+                if (act !== exp) {
+                  console.error("[STOP] Isolated file integrity check failed.");
+                  process.exit(1);
+                }
+              }
+
+              // Minimal allowlisted child env — excludes GITHUB_TOKEN, ACTIONS_*, TGCLOUD_DEBUG, TG_CLOUD_API_URL, TGCLOUD_BETA
+              const childEnv = {
+                PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
+                HOME: tmpDir,
+                TMPDIR: tmpDir,
+                NO_COLOR: "1",
+                TGCLOUD_TOKEN: token,
+              };
+
+              const res = spawnSync(
+                process.execPath,
+                [cliBin, "run", "tasks/tmpNonStorageP1Digest", "{}"],
+                { cwd: tmpDir, env: childEnv, encoding: "utf8", timeout: 60000 }
+              );
+
+              // Scrub raw output before inspecting; never print raw stdout/stderr
+              const stripAnsi = (s) => String(s || "").replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "");
+              const cleanStdout = stripAnsi(res.stdout);
+              const cleanStderr = stripAnsi(res.stderr);
+              const rawCombined = `${cleanStdout}\n${cleanStderr}`;
+              const hasUnexpectedSecretLeak =
+                rawCombined.includes(token) ||
+                rawCombined.includes(expectedAppId) ||
+                /\bapp\d+:[A-Za-z0-9._-]{4,}\b/i.test(rawCombined) ||
+                /\bAuthorization\s*:/i.test(rawCombined) ||
+                /\bBearer\s+\S+/i.test(rawCombined);
+
+              const classifyError = () => {
+                if (res.status === 0) return null;
+                if (res.error && res.error.code === "ETIMEDOUT") return "TIMEOUT";
+                if (/(?:^|\b)(?:401|403)\b|token[^\n]{0,40}(?:invalid|expired|rejected)|unauthorized|forbidden/i.test(rawCombined)) return "AUTH_ERROR";
+                if (/could not reach|fetch failed|enotfound|econnrefused|econnreset|etimedout|network error/i.test(rawCombined)) return "NETWORK_ERROR";
+                if (/\bhttp\s+[45]\d{2}\b|\bserver error\b|\binvalid response from server\b/i.test(rawCombined)) return "HTTP_ERROR";
+                return "UNKNOWN_CLI_ERROR";
+              };
+
+              const returnLine = cleanStdout
+                .split(/\r?\n/)
+                .map((l) => l.trim())
+                .findLast((l) => l.startsWith("< "));
+
+              let elapsedMs = null;
+              let returnKind = "missing";
+              let returnObserved = false;
+              let parsed = null;
+
+              if (returnLine) {
+                let body = returnLine.slice(2).trim();
+                const msMatch = body.match(/\s+(\d+)ms$/);
+                if (msMatch) {
+                  elapsedMs = Number(msMatch[1]);
+                  body = body.slice(0, -msMatch[0].length).trim();
+                }
+                if (body === "undefined") {
+                  returnKind = "undefined";
+                  returnObserved = false;
+                } else if (/^Error\s*:/i.test(body)) {
+                  returnKind = "error_value";
+                  returnObserved = false;
+                } else {
+                  try {
+                    const json5Mod = await import(pathToFileURL(path.join(workspace, "node_modules", "json5", "dist", "index.mjs")).href);
+                    const candidate = (json5Mod.default || json5Mod).parse(body);
+                    if (candidate !== null && typeof candidate === "object" && !Array.isArray(candidate)) {
+                      parsed = candidate;
+                      returnKind = "object";
+                      returnObserved = true;
+                    } else {
+                      returnKind = "invalid_format";
+                      returnObserved = false;
+                    }
+                  } catch {
+                    parsed = null;
+                    returnKind = "invalid_format";
+                    returnObserved = false;
+                  }
+                }
+              }
+
+              const safePick = (obj, key, validator) =>
+                obj && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, key) && validator(obj[key])
+                  ? obj[key]
+                  : null;
+
+              const isBool = (v) => typeof v === "boolean";
+              const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+              const isCode = (v) => v === null || (typeof v === "string" && /^[A-Z0-9_]{1,64}$/.test(v));
+              const errorCategory = classifyError();
+
+              const summary = {
+                cliExitCode: res.status,
+                timedOut: Boolean(res.error && res.error.code === "ETIMEDOUT"),
+                errorCategory,
+                redactionTriggered: hasUnexpectedSecretLeak,
+                returnObserved,
+                returnKind,
+                elapsedMs,
+                probe: safePick(parsed, "probe", (v) => v === "P1"),
+                kind: safePick(parsed, "kind", (v) => v === "non_storage_crypto_digest"),
+                algorithm: safePick(parsed, "algorithm", (v) => v === "SHA-256"),
+                inputVector: safePick(parsed, "inputVector", (v) => v === "abc"),
+                inputByteLength: safePick(parsed, "inputByteLength", isNum),
+                digestAvailable: safePick(parsed, "digestAvailable", isBool),
+                outputByteLength: safePick(parsed, "outputByteLength", isNum),
+                expectedByteLength: safePick(parsed, "expectedByteLength", isNum),
+                digestMatchesReference: safePick(parsed, "digestMatchesReference", isBool),
+                passed: safePick(parsed, "passed", isBool),
+                status: safePick(parsed, "status", (v) => v === "PASS" || v === "FAIL"),
+                errorCode: safePick(parsed, "errorCode", isCode),
+                errorName: safePick(parsed, "errorName", (v) => typeof v === "string" && /^[A-Za-z0-9_]{1,64}$/.test(v)),
+              };
+
+              console.log(JSON.stringify(summary, null, 2));
+
+              if (res.status !== 0) {
+                console.error(`[RESULT] P1 CLOUD FAILED (${errorCategory || "UNKNOWN_CLI_ERROR"}; raw error output suppressed for public-repo safety).`);
+                process.exit(1);
+              }
+              if (returnKind === "undefined" || returnKind === "missing") {
+                console.error("[RESULT] P1 CLOUD PARTIAL (task return value was undefined or not surfaced by POST /run).");
+                process.exit(2);
+              }
+              if (!returnObserved || summary.passed !== true || summary.digestMatchesReference !== true || summary.status !== "PASS") {
+                console.error("[RESULT] P1 CLOUD FAILED (sanitized probe result did not pass or was invalid).");
+                process.exit(1);
+              }
+              console.log("[RESULT] P1 CLOUD VERIFIED");
+            } catch {
+              console.error("[STOP] Unexpected internal execution error (details suppressed for public-repo safety).");
+              process.exit(1);
+            }
+          '
+
+      - name: Guaranteed cleanup of isolated temporary directory
+        if: always()
+        shell: bash
+        run: |
+          set +x
+          set -euo pipefail
+          if [[ -n "${RUNNER_TEMP:-}" && -d "$RUNNER_TEMP" ]]; then
+            rm -rf -- "${RUNNER_TEMP}"/tgcloud-min-p1-*
+          fi
+          echo "[cleanup] Isolated temporary directory cleanup completed."
