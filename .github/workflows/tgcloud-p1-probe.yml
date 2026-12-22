@@ -37,10 +37,25 @@ jobs:
           persist-credentials: false
 
       - name: Verify Node.js runtime and install exact pinned @tgcloud/cli@0.3.0
+        id: cli
         shell: bash
         run: |
           set +x
           set -euo pipefail
+
+          CLI_DIR=""
+          cli_step_cleanup() {
+            local rc=$?
+            set +x
+            if [[ "$rc" -ne 0 && -n "${CLI_DIR:-}" && -d "$CLI_DIR" ]]; then
+              rm -rf -- "$CLI_DIR"
+            fi
+            exit "$rc"
+          }
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          trap cli_step_cleanup EXIT
+
           NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
           if [[ "$NODE_MAJOR" -lt 18 ]]; then
             echo "[STOP] Node.js >= 18 is required (found v$(node -p 'process.versions.node'))."
@@ -48,31 +63,200 @@ jobs:
           fi
           echo "[ok] Node.js major version: ${NODE_MAJOR}"
 
-          # Verify lockfile pins exact @tgcloud/cli 0.3.0 before installing
-          LOCK_VER="$(node -p 'JSON.parse(require("fs").readFileSync("package-lock.json","utf8")).packages?.["node_modules/@tgcloud/cli"]?.version || ""')"
-          if [[ "$LOCK_VER" != "0.3.0" ]]; then
-            echo "[STOP] Expected @tgcloud/cli 0.3.0 in package-lock.json."
+          if [[ -z "${RUNNER_TEMP:-}" || ! -d "$RUNNER_TEMP" ]]; then
+            echo "[STOP] RUNNER_TEMP is missing or not a directory."
             exit 1
           fi
 
-          # Zero lifecycle scripts, zero cache, zero npx
-          npm ci --ignore-scripts --no-audit --no-fund
+          # Create isolated CLI install directory strictly outside $GITHUB_WORKSPACE
+          CLI_DIR="$(mktemp -d "${RUNNER_TEMP}/tgcloud-cli-030-XXXXXX")"
 
-          CLI_BIN="${GITHUB_WORKSPACE}/node_modules/@tgcloud/cli/bin/tgcloud.js"
-          test -f "$CLI_BIN"
+          # Extract exact verbatim dependency closure for @tgcloud/cli@0.3.0 from root package-lock.json
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import path from "node:path";
+
+            const workspace = path.resolve(process.env.GITHUB_WORKSPACE || "");
+            const runnerTemp = path.resolve(process.env.RUNNER_TEMP || "");
+            const cliDir = path.resolve(process.argv[1] || "");
+
+            if (!cliDir || !runnerTemp || !cliDir.startsWith(runnerTemp + path.sep) || cliDir === workspace || cliDir.startsWith(workspace + path.sep)) {
+              console.error("[STOP] CLI install directory must reside in RUNNER_TEMP outside GITHUB_WORKSPACE.");
+              process.exit(1);
+            }
+
+            const rootPkgPath = path.join(workspace, "package.json");
+            const rootLockPath = path.join(workspace, "package-lock.json");
+            if (!fs.existsSync(rootPkgPath) || !fs.existsSync(rootLockPath)) {
+              console.error("[STOP] Missing root package.json or package-lock.json.");
+              process.exit(1);
+            }
+
+            const rootPkg = JSON.parse(fs.readFileSync(rootPkgPath, "utf8"));
+            const rootLock = JSON.parse(fs.readFileSync(rootLockPath, "utf8"));
+
+            if (rootLock.lockfileVersion !== 3 || !rootLock.packages || typeof rootLock.packages !== "object") {
+              console.error("[STOP] Unsupported package-lock.json format (expected lockfileVersion 3).");
+              process.exit(1);
+            }
+
+            if (rootPkg.dependencies?.["@tgcloud/cli"] !== undefined || rootPkg.devDependencies?.["@tgcloud/cli"] !== "0.3.0") {
+              console.error("[STOP] Root package.json must pin @tgcloud/cli to exact 0.3.0 in devDependencies.");
+              process.exit(1);
+            }
+
+            const pkgs = rootLock.packages;
+            const entryKey = "node_modules/@tgcloud/cli";
+            const entry = pkgs[entryKey];
+            if (!entry || entry.version !== "0.3.0") {
+              console.error("[STOP] Expected @tgcloud/cli 0.3.0 in package-lock.json.");
+              process.exit(1);
+            }
+
+            function resolveDep(fromPath, depName) {
+              let cur = fromPath;
+              while (true) {
+                const candidate = cur ? `${cur}/node_modules/${depName}` : `node_modules/${depName}`;
+                if (Object.prototype.hasOwnProperty.call(pkgs, candidate)) return candidate;
+                if (!cur) return null;
+                const idx = cur.lastIndexOf("/node_modules/");
+                if (idx !== -1) cur = cur.slice(0, idx);
+                else if (cur.startsWith("node_modules/")) cur = "";
+                else return null;
+              }
+            }
+
+            const visited = new Set();
+            const queue = [entryKey];
+            while (queue.length > 0) {
+              const key = queue.shift();
+              if (visited.has(key)) continue;
+              const meta = pkgs[key];
+              if (!meta || typeof meta !== "object") {
+                console.error(`[STOP] Missing lockfile entry for ${key}.`);
+                process.exit(1);
+              }
+              if (meta.link === true) {
+                console.error(`[STOP] Unexpected symlinked dependency in CLI closure: ${key}.`);
+                process.exit(1);
+              }
+              if (typeof meta.version !== "string" || !meta.version) {
+                console.error(`[STOP] Missing version metadata for ${key}.`);
+                process.exit(1);
+              }
+              if (typeof meta.resolved !== "string" || !meta.resolved.startsWith("https://registry.npmjs.org/")) {
+                console.error(`[STOP] Missing or untrusted resolved URL for ${key}.`);
+                process.exit(1);
+              }
+              if (typeof meta.integrity !== "string" || !/^sha512-[A-Za-z0-9+/]+={0,2}$/.test(meta.integrity)) {
+                console.error(`[STOP] Missing or invalid sha512 integrity for ${key}.`);
+                process.exit(1);
+              }
+              if (meta.hasInstallScript === true) {
+                console.error(`[STOP] Unexpected install script in CLI closure: ${key}.`);
+                process.exit(1);
+              }
+              if (meta.os || meta.cpu) {
+                console.error(`[STOP] Unexpected platform-constrained dependency in CLI closure: ${key}.`);
+                process.exit(1);
+              }
+              if (meta.peerDependencies && Object.keys(meta.peerDependencies).length > 0) {
+                console.error(`[STOP] Unexpected peerDependencies in CLI closure: ${key}.`);
+                process.exit(1);
+              }
+              visited.add(key);
+
+              const nextDeps = {
+                ...(meta.dependencies || {}),
+                ...(meta.optionalDependencies || {}),
+              };
+              for (const depName of Object.keys(nextDeps)) {
+                const resolvedKey = resolveDep(key, depName);
+                if (!resolvedKey) {
+                  console.error(`[STOP] Unresolved transitive dependency ${depName} from ${key}.`);
+                  process.exit(1);
+                }
+                if (!visited.has(resolvedKey)) queue.push(resolvedKey);
+              }
+            }
+
+            if (!visited.has("node_modules/json5")) {
+              console.error("[STOP] Expected json5 in @tgcloud/cli@0.3.0 dependency closure.");
+              process.exit(1);
+            }
+
+            const subsetPackages = {
+              "": {
+                name: "tgcloud-p1-cli-isolated",
+                devDependencies: {
+                  "@tgcloud/cli": "0.3.0",
+                },
+              },
+            };
+            for (const key of [...visited].sort()) {
+              subsetPackages[key] = pkgs[key];
+            }
+
+            const subsetPkgJson = {
+              name: "tgcloud-p1-cli-isolated",
+              private: true,
+              devDependencies: {
+                "@tgcloud/cli": "0.3.0",
+              },
+            };
+            const subsetLockJson = {
+              name: "tgcloud-p1-cli-isolated",
+              lockfileVersion: 3,
+              requires: true,
+              packages: subsetPackages,
+            };
+
+            fs.writeFileSync(path.join(cliDir, "package.json"), JSON.stringify(subsetPkgJson, null, 2) + "\n", "utf8");
+            fs.writeFileSync(path.join(cliDir, "package-lock.json"), JSON.stringify(subsetLockJson, null, 2) + "\n", "utf8");
+            console.log(`[ok] Extracted isolated CLI closure: ${visited.size} lockfile entries (integrity/resolved verified).`);
+          ' "$CLI_DIR"
+
+          # Zero lifecycle scripts, zero audit, zero fund — strictly isolated in $CLI_DIR
+          (
+            cd "$CLI_DIR"
+            unset NODE_ENV npm_config_omit NPM_CONFIG_OMIT npm_config_production NPM_CONFIG_PRODUCTION
+            npm ci --ignore-scripts --no-audit --no-fund
+          )
+
+          CLI_BIN="${CLI_DIR}/node_modules/@tgcloud/cli/bin/tgcloud.js"
+          JSON5_MJS="${CLI_DIR}/node_modules/json5/dist/index.mjs"
+          test -f "$CLI_BIN" || { echo "[STOP] Isolated CLI binary missing after npm ci."; exit 1; }
+          test -f "$JSON5_MJS" || { echo "[STOP] Isolated json5 module missing after npm ci."; exit 1; }
+
           CLI_VER="$(node "$CLI_BIN" --version)"
           if [[ "$CLI_VER" != "0.3.0" ]]; then
-            echo "[STOP] Expected installed @tgcloud/cli version 0.3.0."
+            echo "[STOP] Expected installed @tgcloud/cli version 0.3.0 (got ${CLI_VER})."
             exit 1
           fi
-          echo "[ok] Installed CLI verified: @tgcloud/cli@${CLI_VER}"
+          echo "[ok] Installed isolated CLI verified: @tgcloud/cli@${CLI_VER}"
+          echo "cli_dir=${CLI_DIR}" >> "$GITHUB_OUTPUT"
 
       - name: Build and verify isolated two-file project outside workspace
         id: isolate
         shell: bash
+        env:
+          CLI_DIR: ${{ steps.cli.outputs.cli_dir }}
         run: |
           set +x
           set -euo pipefail
+
+          TMP_DIR=""
+          isolate_step_cleanup() {
+            local rc=$?
+            set +x
+            if [[ "$rc" -ne 0 && -n "${TMP_DIR:-}" && -d "$TMP_DIR" ]]; then
+              rm -rf -- "$TMP_DIR"
+            fi
+            exit "$rc"
+          }
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          trap isolate_step_cleanup EXIT
 
           EXP_PROBE="22502d9b152a0f3d176eb10025a70a163018181dd4f2c898ef4df003de98ae4a"
           EXP_WRAP="4e6f7f06a82bb76439c1476fea4ce1f08f72ded1ab5970a879440316ea1cb04d"
@@ -158,14 +342,28 @@ jobs:
             console.log("[ok] Isolated two-file manifest, hashes, and import resolution verified.");
           ' "$TMP_DIR" "$EXP_PROBE" "$EXP_WRAP"
 
-          # Verify real @tgcloud/cli@0.3.0 scanner with cwd=$TMP_DIR finds exact 2 files and 0 strays
+          # Verify real @tgcloud/cli@0.3.0 scanner from isolated CLI_DIR with cwd=$TMP_DIR finds exact 2 files and 0 strays
           (
             cd "$TMP_DIR"
             node --input-type=module -e '
               import path from "node:path";
               import { pathToFileURL } from "node:url";
 
-              const cliRoot = path.join(path.resolve(process.env.GITHUB_WORKSPACE || ""), "node_modules", "@tgcloud", "cli", "src", "core");
+              const workspace = path.resolve(process.env.GITHUB_WORKSPACE || "");
+              const runnerTemp = path.resolve(process.env.RUNNER_TEMP || "");
+              const cliDir = path.resolve(process.env.CLI_DIR || "");
+              const tmpDir = path.resolve(process.cwd());
+
+              if (!cliDir || !runnerTemp || !cliDir.startsWith(runnerTemp + path.sep) || cliDir === workspace || cliDir.startsWith(workspace + path.sep)) {
+                console.error("[STOP] Invalid isolated CLI directory.");
+                process.exit(1);
+              }
+              if (cliDir === tmpDir || cliDir.startsWith(tmpDir + path.sep) || tmpDir.startsWith(cliDir + path.sep)) {
+                console.error("[STOP] CLI directory and P1 project directory must be disjoint.");
+                process.exit(1);
+              }
+
+              const cliRoot = path.join(cliDir, "node_modules", "@tgcloud", "cli", "src", "core");
               const { scanFiles, findStrayFiles } = await import(pathToFileURL(path.join(cliRoot, "scanner.js")).href);
               const { pathToModule } = await import(pathToFileURL(path.join(cliRoot, "snapshot.js")).href);
               const { runnableDirs } = await import(pathToFileURL(path.join(cliRoot, "project-layout.js")).href);
@@ -197,6 +395,7 @@ jobs:
           TGCLOUD_TOKEN: ${{ secrets.TGCLOUD_TOKEN }}
           TGCLOUD_EXPECTED_APP_ID: ${{ vars.TGCLOUD_EXPECTED_APP_ID }}
           ISOLATED_TMP_DIR: ${{ steps.isolate.outputs.tmp_dir }}
+          TGCLOUD_CLI_DIR: ${{ steps.cli.outputs.cli_dir }}
         run: |
           set +x
           set -euo pipefail
@@ -204,9 +403,12 @@ jobs:
           cleanup() {
             local rc=$?
             set +x
-            unset TGCLOUD_TOKEN TGCLOUD_EXPECTED_APP_ID ISOLATED_TMP_DIR || true
+            unset TGCLOUD_TOKEN TGCLOUD_EXPECTED_APP_ID ISOLATED_TMP_DIR TGCLOUD_CLI_DIR || true
             if [[ -n "${TMP_CLEAN_TARGET:-}" && -d "$TMP_CLEAN_TARGET" ]]; then
-              rm -rf "$TMP_CLEAN_TARGET"
+              rm -rf -- "$TMP_CLEAN_TARGET"
+            fi
+            if [[ -n "${CLI_CLEAN_TARGET:-}" && -d "$CLI_CLEAN_TARGET" ]]; then
+              rm -rf -- "$CLI_CLEAN_TARGET"
             fi
             exit "$rc"
           }
@@ -215,6 +417,7 @@ jobs:
           trap cleanup EXIT
 
           TMP_CLEAN_TARGET="${ISOLATED_TMP_DIR:-}"
+          CLI_CLEAN_TARGET="${TGCLOUD_CLI_DIR:-}"
           unset TGCLOUD_DEBUG TG_CLOUD_API_URL TGCLOUD_BETA
 
           # Strict silent execution: validate prefix, re-check 2-file manifest, run once with allowlisted env, print sanitized summary ONLY
@@ -229,13 +432,26 @@ jobs:
               const workspace = path.resolve(process.env.GITHUB_WORKSPACE || "");
               const runnerTemp = path.resolve(process.env.RUNNER_TEMP || "");
               const tmpDir = path.resolve(process.env.ISOLATED_TMP_DIR || "");
-              const cliBin = path.join(workspace, "node_modules", "@tgcloud", "cli", "bin", "tgcloud.js");
+              const cliDir = path.resolve(process.env.TGCLOUD_CLI_DIR || "");
+              const cliBin = path.join(cliDir, "node_modules", "@tgcloud", "cli", "bin", "tgcloud.js");
               const expectedAppId = process.env.TGCLOUD_EXPECTED_APP_ID || "";
               const token = process.env.TGCLOUD_TOKEN || "";
 
               // Defense-in-depth containment check
               if (!tmpDir || !runnerTemp || !tmpDir.startsWith(runnerTemp + path.sep) || tmpDir === workspace || tmpDir.startsWith(workspace + path.sep)) {
                 console.error("[STOP] Invalid isolated project directory.");
+                process.exit(1);
+              }
+              if (!cliDir || !cliDir.startsWith(runnerTemp + path.sep) || cliDir === workspace || cliDir.startsWith(workspace + path.sep)) {
+                console.error("[STOP] Invalid isolated CLI directory.");
+                process.exit(1);
+              }
+              if (cliDir === tmpDir || cliDir.startsWith(tmpDir + path.sep) || tmpDir.startsWith(cliDir + path.sep)) {
+                console.error("[STOP] CLI directory and P1 project directory must be disjoint.");
+                process.exit(1);
+              }
+              if (!fs.existsSync(cliBin)) {
+                console.error("[STOP] Isolated CLI binary is missing.");
                 process.exit(1);
               }
 
@@ -343,7 +559,7 @@ jobs:
                   returnObserved = false;
                 } else {
                   try {
-                    const json5Mod = await import(pathToFileURL(path.join(workspace, "node_modules", "json5", "dist", "index.mjs")).href);
+                    const json5Mod = await import(pathToFileURL(path.join(cliDir, "node_modules", "json5", "dist", "index.mjs")).href);
                     const candidate = (json5Mod.default || json5Mod).parse(body);
                     if (candidate !== null && typeof candidate === "object" && !Array.isArray(candidate)) {
                       parsed = candidate;
@@ -415,13 +631,13 @@ jobs:
             }
           '
 
-      - name: Guaranteed cleanup of isolated temporary directory
+      - name: Guaranteed cleanup of isolated temporary directories
         if: always()
         shell: bash
         run: |
           set +x
           set -euo pipefail
           if [[ -n "${RUNNER_TEMP:-}" && -d "$RUNNER_TEMP" ]]; then
-            rm -rf -- "${RUNNER_TEMP}"/tgcloud-min-p1-*
+            rm -rf -- "${RUNNER_TEMP}"/tgcloud-min-p1-* "${RUNNER_TEMP}"/tgcloud-cli-030-*
           fi
-          echo "[cleanup] Isolated temporary directory cleanup completed."
+          echo "[cleanup] Isolated temporary directories cleanup completed."
