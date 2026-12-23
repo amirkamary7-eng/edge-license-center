@@ -88,6 +88,16 @@ jobs:
               "tasks/tmpNonStorageP2Random.js",
               "tasks/tmpNonStorageP5Abort.js",
             ];
+            const KNOWN_GET_RESULT_KEYS = [
+              "revision",
+              "canonical_modules",
+              "modules",
+              "files",
+              "schedules",
+              "meta",
+              "version",
+            ];
+            const KNOWN_GET_RESULT_KEY_SET = new Set(KNOWN_GET_RESULT_KEYS);
 
             function isPlainObject(v) {
               return Boolean(v) && typeof v === "object" && !Array.isArray(v);
@@ -414,6 +424,64 @@ jobs:
                 return { parseOk: true, error: null, revision: rev };
               }
               return { parseOk: false, error: "STATE_INVALID_REVISION", revision: null };
+            }
+
+            function inspectCanonicalModulesSchema(result) {
+              if (!isPlainObject(result)) {
+                return {
+                  canonicalModulesPresent: false,
+                  canonicalModulesType: "missing",
+                  canonicalModulesArrayLength: null,
+                  canonicalModulesPlainObject: false,
+                  knownResultKeysPresent: [],
+                  unknownResultKeyCount: 0,
+                };
+              }
+              const keys = Object.keys(result);
+              const knownResultKeysPresent = KNOWN_GET_RESULT_KEYS.filter((k) =>
+                Object.prototype.hasOwnProperty.call(result, k)
+              );
+              let unknownResultKeyCount = 0;
+              for (const k of keys) {
+                if (!KNOWN_GET_RESULT_KEY_SET.has(k)) unknownResultKeyCount += 1;
+              }
+              const hasKey = Object.prototype.hasOwnProperty.call(result, "canonical_modules");
+              if (!hasKey) {
+                return {
+                  canonicalModulesPresent: false,
+                  canonicalModulesType: "missing",
+                  canonicalModulesArrayLength: null,
+                  canonicalModulesPlainObject: false,
+                  knownResultKeysPresent,
+                  unknownResultKeyCount,
+                };
+              }
+              const val = result.canonical_modules;
+              let canonicalModulesType = "object";
+              let canonicalModulesArrayLength = null;
+              if (val === undefined) {
+                canonicalModulesType = "missing";
+              } else if (val === null) {
+                canonicalModulesType = "null";
+              } else if (Array.isArray(val)) {
+                canonicalModulesType = "array";
+                canonicalModulesArrayLength = val.length;
+              } else {
+                const t = typeof val;
+                if (t === "string" || t === "number" || t === "boolean" || t === "object") {
+                  canonicalModulesType = t;
+                } else {
+                  canonicalModulesType = "missing";
+                }
+              }
+              return {
+                canonicalModulesPresent: true,
+                canonicalModulesType,
+                canonicalModulesArrayLength,
+                canonicalModulesPlainObject: isPlainObject(val),
+                knownResultKeysPresent,
+                unknownResultKeyCount,
+              };
             }
 
             function collectRemoteModuleNamesFromMap(canonicalModules, token, expectedAppId) {
@@ -815,6 +883,10 @@ jobs:
                   ? parseRevisionFromObject(getRes.result)
                   : { parseOk: false, error: getRes.errCat || "GET_FAILED", revision: null };
 
+                const canonicalSchema = getOk
+                  ? inspectCanonicalModulesSchema(getRes.result)
+                  : inspectCanonicalModulesSchema(null);
+
                 const modInv = getOk
                   ? collectRemoteModuleNamesFromMap(getRes.result.canonical_modules, token, expectedAppId)
                   : {
@@ -940,6 +1012,12 @@ jobs:
                   revisionParseOk: revInfo.parseOk,
                   revisionError: revInfo.parseOk ? null : (revInfo.error || "STATE_INVALID"),
                   remoteDirPresent: modInv.remoteDirPresent,
+                  canonicalModulesPresent: canonicalSchema.canonicalModulesPresent,
+                  canonicalModulesType: canonicalSchema.canonicalModulesType,
+                  canonicalModulesArrayLength: canonicalSchema.canonicalModulesArrayLength,
+                  canonicalModulesPlainObject: canonicalSchema.canonicalModulesPlainObject,
+                  knownResultKeysPresent: canonicalSchema.knownResultKeysPresent,
+                  unknownResultKeyCount: canonicalSchema.unknownResultKeyCount,
                   totalFiles: modInv.totalFiles,
                   skippedInvalidNames: modInv.skippedInvalidNames,
                   skippedSymlinks: modInv.skippedSymlinks,
