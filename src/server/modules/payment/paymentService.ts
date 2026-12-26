@@ -1,5 +1,9 @@
 import crypto from 'crypto';
-import { PAYMENT_NETWORK } from '../../../shared/constants';
+import {
+  APPROVED_DESTINATION_WALLET_SETTING_KEY,
+  PAYMENT_NETWORK,
+  UNIVERSAL_MAX_DEVICES,
+} from '../../../shared/constants';
 import type { OrderRecord, OrderType, PaymentRecord } from '../../../shared/types';
 import { runImmediateTransaction, type SqliteDb } from '../../db/connection';
 import { AuditService } from '../audit/auditService';
@@ -56,6 +60,40 @@ export class PaymentService {
     this.audit = new AuditService(db);
     this.users = new UserRepository(db);
     this.support = new SupportService(db);
+  }
+
+  /**
+   * Reads the single approved destination wallet strictly from `approved_payment_destination_wallet`
+   * (Migration 005 Option 1) and cross-checks against the authoritative code constant.
+   * NEVER reads or falls back to historical `payment_destination_wallet`.
+   */
+  private resolveApprovedDestinationWallet(): string {
+    const approvedConst = normalizeEvmAddress(PAYMENT_NETWORK.destinationWalletAddress);
+    const row = this.db
+      .prepare(`SELECT value FROM system_settings WHERE key = ?`)
+      .get(APPROVED_DESTINATION_WALLET_SETTING_KEY) as { value: string } | undefined;
+
+    if (row) {
+      const settingVal = normalizeEvmAddress(row.value);
+      if (!isValidEvmAddress(settingVal) || settingVal !== approvedConst) {
+        throw new PaymentError(
+          'DESTINATION_WALLET_CONFLICT',
+          'Configured approved destination wallet conflicts with authoritative payment constant.',
+          500
+        );
+      }
+      return settingVal;
+    }
+
+    if (!isValidEvmAddress(approvedConst)) {
+      throw new PaymentError(
+        'DESTINATION_WALLET_INVALID',
+        'Authoritative destination wallet constant is invalid.',
+        500
+      );
+    }
+
+    return approvedConst;
   }
 
   /**
@@ -197,6 +235,7 @@ export class PaymentService {
       const uniqueOffsetMicro = this.allocateUniqueMicroOffset(plan.price_usdc_micro);
       const payableMicro = plan.price_usdc_micro + uniqueOffsetMicro;
 
+      const destinationWallet = this.resolveApprovedDestinationWallet();
       const res = this.db
         .prepare(
           `INSERT INTO orders (
@@ -229,7 +268,7 @@ export class PaymentService {
           plan.price_usd_display,
           normalizedSenderWallet,
           PAYMENT_NETWORK.usdcContractAddress,
-          PAYMENT_NETWORK.destinationWalletAddress,
+          destinationWallet,
           initialStatus,
           expiresAt
         );
@@ -346,6 +385,24 @@ export class PaymentService {
         ? 'Phase 1 DRY_RUN: TxID syntax, expiry, and anti-replay validated; live Polygon settlement disabled.'
         : 'Queued for Polygon PoS Native USDC receipt verification.';
 
+      // Strictly read payment destination & contract from the order snapshot (ZERO fallback to config/old wallet)
+      const orderDestinationWallet = normalizeEvmAddress(order.destination_wallet ?? '');
+      if (!isValidEvmAddress(orderDestinationWallet)) {
+        throw new PaymentError(
+          'ORDER_DESTINATION_WALLET_INVALID',
+          'Order is missing a valid destination wallet snapshot.',
+          409
+        );
+      }
+      const orderTokenContract = normalizeEvmAddress(order.token_contract ?? '');
+      if (orderTokenContract !== normalizeEvmAddress(PAYMENT_NETWORK.usdcContractAddress)) {
+        throw new PaymentError(
+          'ORDER_TOKEN_CONTRACT_INVALID',
+          'Order token contract does not match official Polygon PoS Native USDC.',
+          409
+        );
+      }
+
       const insertRes = this.db
         .prepare(
           `INSERT INTO payments (
@@ -364,8 +421,8 @@ export class PaymentService {
           order.id,
           params.userId,
           normalizedHash,
-          PAYMENT_NETWORK.usdcContractAddress,
-          PAYMENT_NETWORK.destinationWalletAddress,
+          orderTokenContract,
+          orderDestinationWallet,
           payableMicro,
           paymentStatus,
           note
@@ -546,7 +603,10 @@ export class PaymentService {
       orderExpiresEpoch: Math.floor(new Date(order.expires_at).getTime() / 1000),
       expectedSenderWallet: order.expected_sender_wallet ?? null,
       requireExactAmount: true,
-      minConfirmations: this.options.minConfirmations ?? PAYMENT_NETWORK.minConfirmations,
+      minConfirmations: Math.max(
+        this.options.minConfirmations ?? PAYMENT_NETWORK.minConfirmations,
+        PAYMENT_NETWORK.minConfirmations
+      ),
       expectedContract: order.token_contract,
       expectedDestinationWallet: order.destination_wallet,
     });
@@ -681,7 +741,7 @@ export class PaymentService {
               planId: plan.id,
               planCode: plan.code,
               durationDays: plan.duration_days,
-              maxDevices: plan.max_devices,
+              maxDevices: UNIVERSAL_MAX_DEVICES,
               confirmedOrderId: order.id,
               actorId,
             });
@@ -693,7 +753,7 @@ export class PaymentService {
               planId: plan.id,
               planCode: plan.code,
               durationDays: plan.duration_days,
-              maxDevices: plan.max_devices,
+              maxDevices: UNIVERSAL_MAX_DEVICES,
               orderId: order.id,
               actorId,
               requireConfirmedPayment: true,

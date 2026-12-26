@@ -446,7 +446,15 @@ describe('Phase 1.8.3.6 — Subscription Horizontal Carousel', () => {
     expect(html).toContain('$8.99 USDC');
     expect(html).toContain('$16.99 USDC');
     expect(html).toContain('data-carousel-dot="0"');
-    expect(html).toContain('Recommended');
+    expect(html).toContain('Best Value');
+    expect(html).toContain('data-testid="best-value-label"');
+    expect(html).toContain('1 Active Device');
+    const bestValueMatches = html.match(/data-testid="best-value-label"/g) ?? [];
+    expect(bestValueMatches).toHaveLength(1);
+    expect(html).toMatch(/data-plan-card="EDGE_12M"[^>]*data-active="true"[^>]*data-best-value="true"/);
+    expect(html).toMatch(/data-plan-card="EDGE_6M"[^>]*data-best-value="false"/);
+    expect(html).toContain('role="button"');
+    expect(html).toContain('tabindex="0"');
   });
 });
 
@@ -507,7 +515,10 @@ describe('Phase 1.8.3.6 — Devices Management, Notifications & Support Center',
     expect(html).toContain('Samsung Galaxy S24 Ultra');
     expect(html).toContain('abcdef...4321');
     expect(html).not.toContain('abcdef1234567890fedcba0987654321');
-    expect(html).toContain('Unlink Device');
+    expect(html).not.toContain('Unlink Device');
+    expect(html).toContain('Request via Support');
+    expect(html).toContain('All plans are limited to 1 active device.');
+    expect(html).toContain('Self-service unbinding is disabled; device replacement requires an official support ticket.');
     expect(html).toContain('1 / 5');
   });
 

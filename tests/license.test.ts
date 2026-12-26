@@ -152,15 +152,98 @@ describe('License Engine: Fail-Closed RSA, Confirmed Payment Guard, Renewal, Unb
       expect(check2.valid).toBe(false);
       expect(check2.reason).toBe('DEVICE_LIMIT_EXCEEDED');
 
-      // 3. Unbinding device-001 frees the slot so device-002 can bind
+      // 3. Self-service unbind by user MUST be rejected (`SELF_SERVICE_UNBIND_DISABLED`)
+      let selfServiceError: unknown;
+      try {
+        service.unbindDevice({
+          licenseKey: license.license_key,
+          deviceFingerprint: 'android-fp-device-001',
+          actorType: 'user',
+          actorId: user.telegram_id,
+          requesterUserId: user.id,
+        });
+      } catch (err) {
+        selfServiceError = err;
+      }
+      expect(selfServiceError).toBeInstanceOf(LicenseError);
+      expect((selfServiceError as LicenseError).code).toBe('SELF_SERVICE_UNBIND_DISABLED');
+
+      const blockedAudit = db
+        .prepare(
+          `SELECT action FROM audit_logs WHERE action = 'SELF_SERVICE_UNBIND_BLOCKED' AND entity_id = ?`
+        )
+        .get('android-fp-device-001') as { action: string } | undefined;
+      expect(blockedAudit?.action).toBe('SELF_SERVICE_UNBIND_BLOCKED');
+
+      const deviceAfterBlocked = db
+        .prepare('SELECT status FROM devices WHERE license_id = ? AND device_fingerprint = ?')
+        .get(license.id, 'android-fp-device-001') as { status: string } | undefined;
+      expect(deviceAfterBlocked?.status).toBe('active');
+
+      // 3b. Admin soft-revoke without ticketCode or reason MUST be rejected
+      let missingTicketError: unknown;
+      try {
+        service.unbindDevice({
+          licenseKey: license.license_key,
+          deviceFingerprint: 'android-fp-device-001',
+          actorType: 'admin',
+          actorId: '900000001',
+          reason: 'Verified Android device replacement',
+        });
+      } catch (err) {
+        missingTicketError = err;
+      }
+      expect(missingTicketError).toBeInstanceOf(LicenseError);
+      expect((missingTicketError as LicenseError).code).toBe('SUPPORT_TICKET_REQUIRED');
+
+      let missingReasonError: unknown;
+      try {
+        service.unbindDevice({
+          licenseKey: license.license_key,
+          deviceFingerprint: 'android-fp-device-001',
+          actorType: 'admin',
+          actorId: '900000001',
+          ticketCode: 'SUP-2026-0101',
+        });
+      } catch (err) {
+        missingReasonError = err;
+      }
+      expect(missingReasonError).toBeInstanceOf(LicenseError);
+      expect((missingReasonError as LicenseError).code).toBe('UNBIND_REASON_REQUIRED');
+
+      // 3c. Admin soft-revoke with valid ticketCode + reason preserves row as revoked (no physical delete)
       const unbindRes = service.unbindDevice({
         licenseKey: license.license_key,
         deviceFingerprint: 'android-fp-device-001',
-        actorType: 'user',
-        actorId: user.telegram_id,
-        requesterUserId: user.id,
+        actorType: 'admin',
+        actorId: '900000001',
+        ticketCode: 'SUP-2026-0101',
+        reason: 'Verified Android device replacement',
       });
       expect(unbindRes.unbound).toBe(true);
+      expect(unbindRes.softRevoked).toBe(true);
+      expect(unbindRes.status).toBe('revoked');
+      expect(unbindRes.ticketCode).toBe('SUP-2026-0101');
+
+      const revokedRow = db
+        .prepare('SELECT status FROM devices WHERE license_id = ? AND device_fingerprint = ?')
+        .get(license.id, 'android-fp-device-001') as { status: string } | undefined;
+      expect(revokedRow?.status).toBe('revoked');
+
+      const revokeAudit = db
+        .prepare(
+          `SELECT action FROM audit_logs WHERE action = 'LICENSE_DEVICE_SOFT_REVOKED' AND entity_id = ?`
+        )
+        .get('android-fp-device-001') as { action: string } | undefined;
+      expect(revokeAudit?.action).toBe('LICENSE_DEVICE_SOFT_REVOKED');
+
+      // Revoked device stays rejected; replacement device-002 can now bind
+      const checkRevokedDevice = service.validateForAndroid({
+        licenseKey: license.license_key,
+        deviceFingerprint: 'android-fp-device-001',
+      });
+      expect(checkRevokedDevice.valid).toBe(false);
+      expect(checkRevokedDevice.reason).toBe('DEVICE_REVOKED');
 
       const checkAfterUnbind = service.validateForAndroid({
         licenseKey: license.license_key,
@@ -239,7 +322,7 @@ describe('License Engine: Fail-Closed RSA, Confirmed Payment Guard, Renewal, Unb
       expect(history.map((h) => h.action)).toEqual(
         expect.arrayContaining([
           'ISSUED',
-          'DEVICE_UNBOUND',
+          'DEVICE_SOFT_REVOKED',
           'RENEWED',
           'STATUS_REVOKED',
           'STATUS_ACTIVE',

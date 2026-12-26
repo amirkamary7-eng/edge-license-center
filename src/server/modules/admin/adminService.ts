@@ -1,3 +1,4 @@
+import { UNIVERSAL_MAX_DEVICES } from '../../../shared/constants';
 import type {
   AdminDashboardSummary,
   AdminRecord,
@@ -189,7 +190,8 @@ export class AdminService {
   }
 
   /**
-   * Allows authorized admin to toggle plan availability or max_devices without altering frozen commercial prices.
+   * Allows authorized admin to toggle plan availability without altering frozen commercial prices
+   * or the universal one-device policy (`max_devices = 1`).
    */
   updatePlanControls(params: {
     code: string;
@@ -197,6 +199,14 @@ export class AdminService {
     maxDevices?: number;
     adminActorId: string;
   }): PlanRecord {
+    if (params.maxDevices !== undefined && params.maxDevices !== UNIVERSAL_MAX_DEVICES) {
+      throw new AdminOperationError(
+        'MAX_DEVICES_LOCKED_TO_ONE',
+        `All plans are permanently locked to ${UNIVERSAL_MAX_DEVICES} active device.`,
+        400
+      );
+    }
+
     return runImmediateTransaction(this.db, () => {
       const plan = this.db
         .prepare('SELECT * FROM plans WHERE code = ?')
@@ -205,7 +215,7 @@ export class AdminService {
         throw new AdminOperationError('PLAN_NOT_FOUND', 'Plan not found.', 404);
       }
       const nextActive = params.isActive === undefined ? plan.is_active : params.isActive ? 1 : 0;
-      const nextDevices = params.maxDevices ?? plan.max_devices;
+      const nextDevices = UNIVERSAL_MAX_DEVICES;
 
       this.db
         .prepare(
@@ -220,7 +230,11 @@ export class AdminService {
         entityType: 'plan',
         entityId: plan.code,
         severity: 'warning',
-        metadata: { isActive: nextActive, maxDevices: nextDevices },
+        metadata: {
+          isActive: nextActive,
+          previousMaxDevices: plan.max_devices,
+          maxDevices: nextDevices,
+        },
       });
 
       return this.db.prepare('SELECT * FROM plans WHERE id = ?').get(plan.id) as PlanRecord;

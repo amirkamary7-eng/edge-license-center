@@ -3,6 +3,10 @@ import { useState } from 'react';
 import type { LicenseRecord, OrderRecord } from '../../shared/types';
 import type { PublicConfigResponse } from '../api';
 import { copy, type Locale, type NavSection } from '../i18n';
+import {
+  APPROVED_NETWORK_TOKEN_LABEL,
+  APPROVED_UI_DESTINATION_WALLET,
+} from './subscription/paymentDestination';
 
 interface HomeViewProps {
   locale: Locale;
@@ -123,37 +127,8 @@ export function HomeView({ locale, config, orders, licenses, onNavigate }: HomeV
           <div className="px-6 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <span className="text-sm text-[#9CA3AF]">{t.home.specAsset}</span>
             <span dir="ltr" className="text-sm font-mono text-[#2DD4BF]">
-              {config.network.currencySymbol} · {config.network.tokenStandard}
+              {APPROVED_NETWORK_TOKEN_LABEL}
             </span>
-          </div>
-
-          <div className="px-6 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <span className="text-sm text-[#9CA3AF]">{t.home.specContract}</span>
-            <div className="flex items-center gap-2 min-w-0">
-              <code
-                dir="ltr"
-                className="text-xs sm:text-sm font-mono text-[#F3F4F6] truncate max-w-[260px] sm:max-w-none"
-              >
-                {config.network.usdcContractAddress}
-              </code>
-              <button
-                type="button"
-                onClick={() => handleCopy('contract', config.network.usdcContractAddress)}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-[#131C31] hover:bg-[#1A2642] border border-[#2B3B5E] text-xs text-[#CBD5E1] shrink-0"
-              >
-                {copiedField === 'contract' ? (
-                  <>
-                    <Check className="w-3.5 h-3.5 text-[#14B8A6]" />
-                    <span>{t.copied}</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="w-3.5 h-3.5" />
-                    <span>{t.copy}</span>
-                  </>
-                )}
-              </button>
-            </div>
           </div>
 
           <div className="px-6 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -163,12 +138,12 @@ export function HomeView({ locale, config, orders, licenses, onNavigate }: HomeV
                 dir="ltr"
                 className="text-xs sm:text-sm font-mono text-[#D4AF37] truncate max-w-[260px] sm:max-w-none"
               >
-                {config.network.destinationWalletAddress}
+                {APPROVED_UI_DESTINATION_WALLET}
               </code>
               <button
                 type="button"
-                onClick={() => handleCopy('wallet', config.network.destinationWalletAddress)}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-[#131C31] hover:bg-[#1A2642] border border-[#2B3B5E] text-xs text-[#CBD5E1] shrink-0"
+                onClick={() => handleCopy('wallet', APPROVED_UI_DESTINATION_WALLET)}
+                className="min-h-[44px] inline-flex items-center gap-1 px-3 py-1.5 rounded-md bg-[#131C31] hover:bg-[#1A2642] border border-[#2B3B5E] text-xs text-[#CBD5E1] shrink-0"
               >
                 {copiedField === 'wallet' ? (
                   <>

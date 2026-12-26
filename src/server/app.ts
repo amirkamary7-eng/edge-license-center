@@ -2,10 +2,12 @@ import crypto from 'crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
 import {
+  APPROVED_DESTINATION_WALLET_SETTING_KEY,
   BRAND_NAME,
   BRAND_OWNER,
   PAYMENT_NETWORK,
   TELEGRAM_BOT_HANDLE,
+  UNIVERSAL_MAX_DEVICES,
 } from '../shared/constants';
 import type { AdminRecord, AdminRole, UserRecord } from '../shared/types';
 import { createOperationalBotDataStore } from './bot/runtime/botDataStore';
@@ -476,6 +478,26 @@ export function createApiApp({
     const phaseRow = db
       .prepare(`SELECT value FROM system_settings WHERE key = 'system_phase'`)
       .get() as { value: string } | undefined;
+    const approvedWalletRow = db
+      .prepare(`SELECT value FROM system_settings WHERE key = ?`)
+      .get(APPROVED_DESTINATION_WALLET_SETTING_KEY) as { value: string } | undefined;
+
+    if (
+      approvedWalletRow &&
+      approvedWalletRow.value.trim().toLowerCase() !==
+        PAYMENT_NETWORK.destinationWalletAddress.toLowerCase()
+    ) {
+      audit.record({
+        actorType: 'system',
+        actorId: 'public_config',
+        action: 'APPROVED_WALLET_CONFIG_CONFLICT',
+        entityType: 'system_setting',
+        entityId: APPROVED_DESTINATION_WALLET_SETTING_KEY,
+        severity: 'critical',
+      });
+      res.status(500).json({ error: 'DESTINATION_WALLET_CONFLICT' });
+      return;
+    }
 
     res.json({
       brandName: BRAND_NAME,
@@ -821,19 +843,22 @@ export function createApiApp({
     requireAuth,
     requireChannelMembership,
     sensitiveWriteLimiter,
-    (req, res, next) => {
-      try {
-        const result = licenseService.unbindDevice({
-          licenseKey: String(req.params.licenseKey),
-          deviceFingerprint: String(req.params.fingerprint),
-          actorType: 'user',
-          actorId: req.authUser!.telegram_id,
-          requesterUserId: req.authUser!.id,
-        });
-        res.json(result);
-      } catch (err) {
-        next(err);
-      }
+    (req, res) => {
+      audit.record({
+        actorType: 'user',
+        actorId: req.authUser!.telegram_id,
+        action: 'SELF_SERVICE_UNBIND_BLOCKED',
+        entityType: 'device',
+        entityId: String(req.params.fingerprint),
+        severity: 'warning',
+        metadata: { licenseKey: String(req.params.licenseKey) },
+        ipAddress: req.ip,
+      });
+      res.status(403).json({
+        error: 'SELF_SERVICE_UNBIND_DISABLED',
+        message:
+          'Self-service device unbinding is disabled. Please submit a support ticket to request device replacement.',
+      });
     }
   );
 
@@ -943,26 +968,105 @@ export function createApiApp({
         return;
       }
 
-      // If timestamped HMAC headers are sent by Cloudflare Worker, verify strictly
-      const edgeTs = req.header('x-edge-timestamp');
-      const edgeSig = req.header('x-edge-signature');
-      if (edgeTs || edgeSig) {
-        const tsNum = Number(edgeTs);
-        const nowSec = Math.floor(Date.now() / 1000);
-        if (!Number.isInteger(tsNum) || Math.abs(nowSec - tsNum) > 60 || !edgeSig) {
-          res.status(401).json({ error: 'INVALID_GATEWAY_TIMESTAMP' });
-          return;
-        }
-        const expectedSig = crypto
-          .createHmac('sha256', env.GATEWAY_SHARED_SECRET)
-          .update(`${edgeTs}.${req.rawBody ?? JSON.stringify(req.body)}`)
-          .digest('hex');
-        const sigA = Buffer.from(edgeSig.toLowerCase(), 'utf8');
-        const sigB = Buffer.from(expectedSig.toLowerCase(), 'utf8');
-        if (sigA.length !== sigB.length || !crypto.timingSafeEqual(sigA, sigB)) {
-          res.status(401).json({ error: 'INVALID_GATEWAY_SIGNATURE' });
-          return;
-        }
+      // Fail-closed: mandatory timestamped HMAC-SHA256 signature and durable replay defense
+      const edgeTs = req.header('x-edge-timestamp')?.trim();
+      const edgeSig = req.header('x-edge-signature')?.trim();
+      if (!edgeTs || !edgeSig) {
+        audit.record({
+          actorType: 'gateway',
+          actorId: req.ip ?? 'unknown',
+          action: 'GATEWAY_AUTH_HEADERS_MISSING',
+          entityType: 'security',
+          severity: 'warning',
+          ipAddress: req.ip,
+        });
+        res.status(401).json({ error: 'GATEWAY_AUTH_HEADERS_REQUIRED' });
+        return;
+      }
+
+      if (!/^\d+$/.test(edgeTs)) {
+        audit.record({
+          actorType: 'gateway',
+          actorId: req.ip ?? 'unknown',
+          action: 'GATEWAY_INVALID_TIMESTAMP',
+          entityType: 'security',
+          severity: 'warning',
+          ipAddress: req.ip,
+        });
+        res.status(401).json({ error: 'INVALID_GATEWAY_TIMESTAMP' });
+        return;
+      }
+      const tsNum = Number(edgeTs);
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (!Number.isSafeInteger(tsNum) || Math.abs(nowSec - tsNum) > 60) {
+        audit.record({
+          actorType: 'gateway',
+          actorId: req.ip ?? 'unknown',
+          action: 'GATEWAY_EXPIRED_TIMESTAMP',
+          entityType: 'security',
+          severity: 'warning',
+          ipAddress: req.ip,
+        });
+        res.status(401).json({ error: 'INVALID_GATEWAY_TIMESTAMP' });
+        return;
+      }
+
+      if (!/^[a-fA-F0-9]{64}$/.test(edgeSig)) {
+        audit.record({
+          actorType: 'gateway',
+          actorId: req.ip ?? 'unknown',
+          action: 'GATEWAY_INVALID_SIGNATURE',
+          entityType: 'security',
+          severity: 'warning',
+          ipAddress: req.ip,
+        });
+        res.status(401).json({ error: 'INVALID_GATEWAY_SIGNATURE' });
+        return;
+      }
+
+      const expectedSig = crypto
+        .createHmac('sha256', env.GATEWAY_SHARED_SECRET)
+        .update(`${edgeTs}.${req.rawBody ?? JSON.stringify(req.body)}`)
+        .digest('hex');
+      const sigA = Buffer.from(edgeSig.toLowerCase(), 'utf8');
+      const sigB = Buffer.from(expectedSig.toLowerCase(), 'utf8');
+      if (sigA.length !== sigB.length || !crypto.timingSafeEqual(sigA, sigB)) {
+        audit.record({
+          actorType: 'gateway',
+          actorId: req.ip ?? 'unknown',
+          action: 'GATEWAY_INVALID_SIGNATURE',
+          entityType: 'security',
+          severity: 'warning',
+          ipAddress: req.ip,
+        });
+        res.status(401).json({ error: 'INVALID_GATEWAY_SIGNATURE' });
+        return;
+      }
+
+      // Durable SQLite replay protection (claimed strictly AFTER signature verification)
+      const replayKey = crypto
+        .createHash('sha256')
+        .update(`${edgeTs}:${edgeSig.toLowerCase()}`, 'utf8')
+        .digest('hex');
+      const claimed = idempotency.claimOnce({
+        scope: 'gateway_validate_hmac',
+        key: replayKey,
+        actorId: 'android_gateway',
+        ttlSeconds: 180,
+        requestHash: hashRequestPayload(req.rawBody ?? req.body),
+      });
+      if (!claimed) {
+        audit.record({
+          actorType: 'gateway',
+          actorId: req.ip ?? 'unknown',
+          action: 'GATEWAY_REPLAY_DETECTED',
+          entityType: 'security',
+          severity: 'warning',
+          metadata: { replayKeyPrefix: replayKey.slice(0, 16) },
+          ipAddress: req.ip,
+        });
+        res.status(409).json({ error: 'GATEWAY_REPLAY_DETECTED' });
+        return;
       }
 
       const parsed = GatewayValidateBody.parse(req.body);
@@ -1120,11 +1224,19 @@ export function createApiApp({
     requireAdminPermission('licenses:write'),
     (req, res, next) => {
       try {
+        const body = z
+          .object({
+            ticketCode: z.string().trim().min(4).max(64),
+            reason: z.string().trim().min(5).max(300),
+          })
+          .parse(req.body);
         const result = licenseService.unbindDevice({
           licenseKey: String(req.params.licenseKey),
           deviceFingerprint: String(req.params.fingerprint),
           actorType: 'admin',
           actorId: req.authUser!.telegram_id,
+          ticketCode: body.ticketCode,
+          reason: body.reason,
         });
         res.json(result);
       } catch (err) {
@@ -1146,7 +1258,7 @@ export function createApiApp({
         const body = z
           .object({
             isActive: z.boolean().optional(),
-            maxDevices: z.number().int().min(1).max(10).optional(),
+            maxDevices: z.literal(UNIVERSAL_MAX_DEVICES).optional(),
           })
           .parse(req.body);
         const plan = adminService.updatePlanControls({

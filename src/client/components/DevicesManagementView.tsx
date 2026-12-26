@@ -1,19 +1,10 @@
-import { KeyRound, Link2, Smartphone, Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import { KeyRound, Link2, ShieldAlert, Smartphone } from 'lucide-react';
 import type { AuthSessionResponse } from '../../shared/types';
-import { apiClient } from '../api';
 import { getShellDictionary } from '../i18n/dictionaries';
 import { formatLocalizedDate, formatLocalizedNumber, type AppLocale } from '../i18n/locale';
 import type { SecondaryRoute } from '../navigation/router';
-import { triggerHaptic } from '../telegram/webAppBridge';
 import { maskFingerprint, type DerivedAccountSummary } from '../utils/accountData';
-import {
-  ActionButton,
-  ConfirmDialog,
-  StateBlock,
-  StatusIndicator,
-  SurfaceCard,
-} from './ui';
+import { StateBlock, StatusIndicator, SurfaceCard } from './ui';
 
 export interface DevicesManagementViewProps {
   locale: AppLocale;
@@ -29,35 +20,9 @@ export function DevicesManagementView({
   session,
   summary,
   loading = false,
-  onRefreshData,
   onPushRoute,
 }: DevicesManagementViewProps) {
   const t = getShellDictionary(locale);
-  const [targetDevice, setTargetDevice] = useState<{
-    licenseKey: string;
-    fingerprint: string;
-    model: string;
-  } | null>(null);
-  const [unbinding, setUnbinding] = useState(false);
-  const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
-
-  const handleConfirmUnbind = async () => {
-    if (!targetDevice) return;
-    setFeedback(null);
-    setUnbinding(true);
-    try {
-      await apiClient.unbindDevice(targetDevice.licenseKey, targetDevice.fingerprint);
-      setTargetDevice(null);
-      await onRefreshData();
-      setFeedback({ kind: 'ok', text: t.devices.unlinkSuccess });
-      triggerHaptic('success');
-    } catch (err) {
-      setFeedback({ kind: 'err', text: (err as Error).message });
-      triggerHaptic('error');
-    } finally {
-      setUnbinding(false);
-    }
-  };
 
   const quotaMax = Math.max(summary.deviceLimit, summary.activeDevicesCount);
 
@@ -87,22 +52,17 @@ export function DevicesManagementView({
         ) : null}
       </div>
 
-      {feedback ? (
-        <SurfaceCard
-          variant={feedback.kind === 'ok' ? 'accentTurquoise' : 'default'}
-          className="text-xs leading-relaxed"
-        >
-          <span
-            className={
-              feedback.kind === 'ok'
-                ? 'text-[var(--edge-turquoise)]'
-                : 'text-[var(--edge-danger-text)]'
-            }
-          >
-            {feedback.text}
-          </span>
-        </SurfaceCard>
-      ) : null}
+      <SurfaceCard variant="accentTurquoise" className="flex items-start gap-2.5 text-xs leading-relaxed">
+        <ShieldAlert
+          className="w-4 h-4 text-[var(--edge-gold)] shrink-0 mt-0.5"
+          aria-hidden="true"
+        />
+        <span className="text-[var(--edge-text-secondary)]">
+          {locale === 'fa'
+            ? 'تمام پلن‌ها محدود به یک دستگاه فعال هستند. جداسازی خودکار غیرفعال است و تعویض دستگاه صرفاً از طریق تیکت پشتیبانی انجام می‌شود.'
+            : 'All plans are limited to 1 active device. Self-service unbinding is disabled; device replacement requires an official support ticket.'}
+        </span>
+      </SurfaceCard>
 
       {!session?.authenticated || summary.boundDevices.length === 0 ? (
         <StateBlock
@@ -187,20 +147,13 @@ export function DevicesManagementView({
                       </span>
                     </span>
 
-                    <ActionButton
-                      variant="danger"
-                      size="sm"
-                      leadingIcon={<Trash2 className="w-3.5 h-3.5" />}
-                      onClick={() =>
-                        setTargetDevice({
-                          licenseKey: device.licenseKey,
-                          fingerprint: device.device_fingerprint,
-                          model: displayModel,
-                        })
-                      }
+                    <button
+                      type="button"
+                      onClick={() => onPushRoute({ id: 'ticket_create' })}
+                      className="text-[11px] font-medium text-[var(--edge-gold)] hover:underline whitespace-nowrap shrink-0"
                     >
-                      {t.devices.unlinkCta}
-                    </ActionButton>
+                      {locale === 'fa' ? 'درخواست تعویض از پشتیبانی' : 'Request via Support'}
+                    </button>
                   </div>
                 ) : null}
               </SurfaceCard>
@@ -220,23 +173,6 @@ export function DevicesManagementView({
           </div>
         </div>
       )}
-
-      <ConfirmDialog
-        open={Boolean(targetDevice)}
-        onClose={() => setTargetDevice(null)}
-        onConfirm={() => void handleConfirmUnbind()}
-        loading={unbinding}
-        title={t.devices.unlinkConfirmTitle}
-        description={
-          targetDevice
-            ? `${targetDevice.model} — ${t.devices.unlinkConfirmDescription}`
-            : t.devices.unlinkConfirmDescription
-        }
-        confirmLabel={t.common.confirm}
-        cancelLabel={t.common.cancel}
-        closeLabel={t.common.close}
-        confirmVariant="danger"
-      />
     </div>
   );
 }

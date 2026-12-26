@@ -22,13 +22,17 @@ export const PAYMENT_NETWORK = {
   tokenStandard: 'ERC-20 (Native USDC)',
   tokenDecimals: 6,
   usdcContractAddress: '0x3c499c542cef5e3811e1192ce70d8cc03d5c3359',
-  destinationWalletAddress: '0xf5fdefb5b02be3b7e16df37859dca111526bcc05',
+  destinationWalletAddress: '0xae723f7ef891c540fa21a3a2e297f9ac38a9b587',
   /** keccak256("Transfer(address,address,uint256)") */
   erc20TransferTopic:
     '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef',
   minConfirmations: 30,
   orderExpiryMinutes: 45,
 } as const;
+
+export const APPROVED_DESTINATION_WALLET_SETTING_KEY =
+  'approved_payment_destination_wallet' as const;
+export const UNIVERSAL_MAX_DEVICES = 1 as const;
 
 export interface FixedPlanSpec {
   readonly code: 'EDGE_1M' | 'EDGE_3M' | 'EDGE_6M' | 'EDGE_12M';
@@ -86,7 +90,7 @@ export const FIXED_PLANS: readonly FixedPlanSpec[] = [
     priceUsd: 8.99,
     priceCents: 899,
     priceUsdcMicro: 8_990_000,
-    maxDevices: 2,
+    maxDevices: 1,
     badgeEn: 'Popular',
     badgeFa: 'پرطرفدار',
     savingsPercent: 25,
@@ -101,7 +105,7 @@ export const FIXED_PLANS: readonly FixedPlanSpec[] = [
     priceUsd: 16.99,
     priceCents: 1699,
     priceUsdcMicro: 16_990_000,
-    maxDevices: 2,
+    maxDevices: 1,
     badgeEn: 'Best Value',
     badgeFa: 'به‌صرفه‌ترین',
     savingsPercent: 29,

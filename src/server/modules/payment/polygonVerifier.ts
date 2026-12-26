@@ -27,6 +27,10 @@ export interface PolygonVerificationResult {
   reason?:
     | 'INVALID_TX_HASH'
     | 'WRONG_CHAIN_ID'
+    | 'INVALID_TOKEN_CONTRACT'
+    | 'BRIDGED_USDC_REJECTED'
+    | 'INVALID_DESTINATION_WALLET'
+    | 'INVALID_MIN_CONFIRMATIONS'
     | 'RECEIPT_NOT_FOUND'
     | 'RECEIPT_TX_HASH_MISMATCH'
     | 'TX_REVERTED'
@@ -57,6 +61,8 @@ export interface PolygonRpcProvider {
 
 const TX_HASH_REGEX = /^0x[a-fA-F0-9]{64}$/;
 const EVM_ADDRESS_REGEX = /^0x[a-fA-F0-9]{40}$/;
+export const POLYGON_BRIDGED_USDCE_CONTRACT =
+  '0x2791bca1f2de4661ed88a30c99a7a9449aa84174' as const;
 
 export function isValidPolygonTxHash(txHash: string): boolean {
   return TX_HASH_REGEX.test(txHash.trim());
@@ -153,13 +159,29 @@ export function verifyPolygonUsdcReceipt(params: {
     return { valid: false, reason: 'INVALID_TX_HASH', txHash: normalizedHash };
   }
 
-  if (params.chainId !== undefined && params.chainId !== PAYMENT_NETWORK.chainId) {
+  if (params.chainId !== PAYMENT_NETWORK.chainId) {
     return {
       valid: false,
       reason: 'WRONG_CHAIN_ID',
       txHash: normalizedHash,
       chainId: params.chainId,
     };
+  }
+
+  const rawContract = (params.expectedContract ?? '').trim().toLowerCase();
+  if (!isValidEvmAddress(rawContract)) {
+    return { valid: false, reason: 'INVALID_TOKEN_CONTRACT', txHash: normalizedHash };
+  }
+  if (rawContract === POLYGON_BRIDGED_USDCE_CONTRACT) {
+    return { valid: false, reason: 'BRIDGED_USDC_REJECTED', txHash: normalizedHash };
+  }
+  if (rawContract !== PAYMENT_NETWORK.usdcContractAddress.toLowerCase()) {
+    return { valid: false, reason: 'INVALID_TOKEN_CONTRACT', txHash: normalizedHash };
+  }
+
+  const rawExpectedWallet = (params.expectedDestinationWallet ?? '').trim().toLowerCase();
+  if (!isValidEvmAddress(rawExpectedWallet)) {
+    return { valid: false, reason: 'INVALID_DESTINATION_WALLET', txHash: normalizedHash };
   }
 
   if (!params.receipt) {
@@ -180,6 +202,16 @@ export function verifyPolygonUsdcReceipt(params: {
   const blockNumber = Number.parseInt(params.receipt.blockNumber, 16);
   const confirmations = Math.max(0, params.latestBlockNumber - blockNumber + 1);
   const minConfirmations = params.minConfirmations ?? PAYMENT_NETWORK.minConfirmations;
+
+  if (!Number.isInteger(minConfirmations) || minConfirmations < PAYMENT_NETWORK.minConfirmations) {
+    return {
+      valid: false,
+      reason: 'INVALID_MIN_CONFIRMATIONS',
+      txHash: normalizedHash,
+      blockNumber: Number.isFinite(blockNumber) ? blockNumber : undefined,
+      confirmations,
+    };
+  }
 
   if (!Number.isFinite(blockNumber) || confirmations < minConfirmations) {
     return {
@@ -230,13 +262,8 @@ export function verifyPolygonUsdcReceipt(params: {
     }
   }
 
-  const expectedWallet = (
-    params.expectedDestinationWallet ?? PAYMENT_NETWORK.destinationWalletAddress
-  ).toLowerCase();
-  const transfers = extractNativeUsdcTransfers(
-    params.receipt,
-    params.expectedContract ?? PAYMENT_NETWORK.usdcContractAddress
-  );
+  const expectedWallet = rawExpectedWallet;
+  const transfers = extractNativeUsdcTransfers(params.receipt, rawContract);
 
   const matchingToTreasury = transfers.filter((t) => t.toAddress === expectedWallet);
   if (matchingToTreasury.length === 0) {
@@ -293,7 +320,8 @@ export function verifyPolygonUsdcReceipt(params: {
     };
   }
 
-  if (params.requireExactAmount && totalMicro !== expectedMicroBig) {
+  const enforceExactAmount = params.requireExactAmount ?? true;
+  if (enforceExactAmount && totalMicro !== expectedMicroBig) {
     return {
       valid: false,
       reason: 'AMOUNT_MISMATCH_CROSS_ORDER',

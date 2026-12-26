@@ -330,9 +330,9 @@ const FA_COPY: SinglePageCopy = {
     },
     {
       id: 'device-limit',
-      question: 'هر پلن از چند دستگاه هم‌زمان پشتیبانی می‌کند؟',
+      question: 'هر اشتراک روی چند دستگاه فعال است؟',
       answer:
-        'تعداد دستگاه مجاز هم‌زمان هر پلن مستقیماً بر روی کارت همان پلن درج شده است (۱ دستگاه برای پلن‌های ۱ و ۳ ماهه؛ ۲ دستگاه برای پلن‌های ۶ و ۱۲ ماهه).',
+        'هر پلن در رابط کاربری اشتراک برای ۱ دستگاه فعال ارائه می‌شود و تعویض دستگاه فقط از طریق پشتیبانی رسمی انجام می‌گردد.',
     },
     {
       id: 'license-security',
@@ -548,9 +548,9 @@ const EN_COPY: SinglePageCopy = {
     },
     {
       id: 'device-limit',
-      question: 'How many devices can use one plan?',
+      question: 'How many active devices are included?',
       answer:
-        'Each plan displays its exact concurrent device allowance on its card (1 device for 1M and 3M plans; 2 devices for 6M and 12M plans).',
+        'Each plan in the subscription experience is displayed for 1 Active Device. Device switching is handled through official support only.',
     },
     {
       id: 'license-security',

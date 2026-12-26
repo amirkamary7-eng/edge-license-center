@@ -1,10 +1,17 @@
-import { Check, Copy, ReceiptText, Search } from 'lucide-react';
-import { useState } from 'react';
+import { AlertTriangle, Check, Copy, ReceiptText, Search, ShieldAlert } from 'lucide-react';
+import { useEffect, useState } from 'react';
 import type { OrderRecord, PaymentRecord } from '../../shared/types';
 import { apiClient, type PublicConfigResponse } from '../api';
 import { getShellDictionary } from '../i18n/dictionaries';
 import { formatLocalizedDate, type AppLocale } from '../i18n/locale';
 import { triggerHaptic } from '../telegram/webAppBridge';
+import {
+  APPROVED_NETWORK_TOKEN_LABEL,
+  APPROVED_UI_DESTINATION_WALLET,
+  evaluateOrderExpiry,
+  resolveOrderPaymentDestination,
+} from './subscription/paymentDestination';
+import { WalletQrCode } from './subscription/WalletQrCode';
 import { ActionButton, BottomSheet, StateBlock, StatusIndicator, SurfaceCard } from './ui';
 
 export interface OrdersHistoryViewProps {
@@ -35,8 +42,9 @@ export function OrdersHistoryView({
   );
   const [txHash, setTxHash] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [feedback, setFeedback] = useState<{ kind: 'ok' | 'info' | 'err'; text: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const q = query.trim().toLowerCase();
   const filteredOrders = orders.filter(
@@ -56,6 +64,20 @@ export function OrdersHistoryView({
 
   const selectedOrder =
     orders.find((o) => o.order_code === activeOrderCode) ?? null;
+  const selectedDestination = resolveOrderPaymentDestination(selectedOrder);
+  const selectedExpiry = evaluateOrderExpiry(selectedOrder, nowMs);
+  const txBlocked =
+    !selectedOrder ||
+    selectedDestination.status !== 'verified' ||
+    selectedExpiry.isExpired ||
+    selectedExpiry.isInvalidExpiry;
+
+  useEffect(() => {
+    if (!selectedExpiry.hasRealExpiry) return;
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [selectedExpiry.hasRealExpiry, selectedExpiry.expiresAtMs]);
 
   const copyText = async (key: string, val: string) => {
     try {
@@ -69,7 +91,12 @@ export function OrdersHistoryView({
 
   const handleSubmitTx = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!selectedOrder || !txHash.trim()) return;
+    if (!selectedOrder || !txHash.trim() || submitting) return;
+    const latestDest = resolveOrderPaymentDestination(selectedOrder);
+    const latestExpiry = evaluateOrderExpiry(selectedOrder, Date.now());
+    if (latestDest.status !== 'verified' || latestExpiry.isExpired || latestExpiry.isInvalidExpiry) {
+      return;
+    }
     setFeedback(null);
     setSubmitting(true);
     try {
@@ -77,12 +104,12 @@ export function OrdersHistoryView({
       setTxHash('');
       await onRefreshData();
       setFeedback({
-        kind: 'ok',
+        kind: res.dryRunBlocked ? 'info' : 'ok',
         text: res.dryRunBlocked
           ? t.subscription.txSuccessDryRun
           : t.subscription.txSuccessLive,
       });
-      triggerHaptic('success');
+      triggerHaptic(res.dryRunBlocked ? 'selection' : 'success');
     } catch (err) {
       setFeedback({ kind: 'err', text: (err as Error).message });
       triggerHaptic('error');
@@ -216,7 +243,7 @@ export function OrdersHistoryView({
         {selectedOrder ? (
           <form onSubmit={handleSubmitTx} className="space-y-4">
             <div className="rounded-xl bg-[var(--edge-surface-2)] border border-[var(--edge-border-gold)] p-3.5 space-y-2 text-xs">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-[var(--edge-text-secondary)]">
                   {t.subscription.exactPayableLabel}
                 </span>
@@ -231,7 +258,7 @@ export function OrdersHistoryView({
                       )
                     )
                   }
-                  className="inline-flex items-center gap-1 font-mono font-bold text-[var(--edge-gold)]"
+                  className="min-h-[44px] inline-flex items-center gap-1 font-mono font-bold text-[var(--edge-gold)]"
                   dir="ltr"
                 >
                   <span>
@@ -248,29 +275,68 @@ export function OrdersHistoryView({
                   )}
                 </button>
               </div>
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--edge-text-secondary)]">
+                <span>{locale === 'fa' ? 'شبکه و توکن' : 'Network & Token'}</span>
+                <span dir="ltr" className="font-mono text-[#0b6f6a] dark:text-[#55D6C8]">
+                  {APPROVED_NETWORK_TOKEN_LABEL}
+                </span>
+              </div>
+            </div>
+
+            {selectedDestination.status === 'mismatch' ? (
+              <div
+                role="alert"
+                data-testid="orders-wallet-mismatch-error"
+                className="rounded-xl bg-[#EF4444]/10 border border-[#EF4444]/40 p-3.5 space-y-1.5 text-xs text-[#b91c1c] dark:text-[#F07178]"
+              >
+                <div className="flex items-start gap-2 font-semibold">
+                  <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>
+                    {locale === 'fa'
+                      ? 'پرداخت متوقف شد: مغایرت آدرس کیف پول مقصد سفارش'
+                      : 'Payment halted: order destination wallet mismatch'}
+                  </span>
+                </div>
+                <div className="text-[10.5px] font-mono text-[var(--edge-text-muted)] break-all" dir="ltr">
+                  {APPROVED_UI_DESTINATION_WALLET}
+                </div>
+              </div>
+            ) : selectedDestination.status === 'verified' ? (
+              <div className="rounded-xl bg-[var(--edge-surface-2)] border border-[var(--edge-border-subtle)] p-3.5 space-y-2.5">
+                <div className="flex justify-center">
+                  <WalletQrCode address={selectedDestination.qrValue} locale={locale} size={140} />
+                </div>
+                <div className="flex items-center justify-between gap-2 text-xs">
                   <span className="text-[var(--edge-text-secondary)]">
                     {t.subscription.destinationWalletLabel}
                   </span>
                   <button
                     type="button"
-                    onClick={() => void copyText('dest', selectedOrder.destination_wallet)}
-                    className="text-[var(--edge-gold)]"
+                    onClick={() => void copyText('dest', selectedDestination.displayAddress)}
+                    className="min-h-[44px] min-w-[44px] px-2 text-[var(--edge-gold)] inline-flex items-center justify-end"
                   >
                     {copiedKey === 'dest' ? t.common.copied : t.common.copy}
                   </button>
                 </div>
                 <code dir="ltr" className="block font-mono text-[11px] break-all">
-                  {selectedOrder.destination_wallet}
+                  {selectedDestination.displayAddress}
                 </code>
               </div>
-              {config?.network.usdcContractAddress ? (
-                <div className="text-[11px] text-[var(--edge-text-muted)] font-mono break-all" dir="ltr">
-                  USDC: {config.network.usdcContractAddress}
-                </div>
-              ) : null}
-            </div>
+            ) : null}
+
+            {selectedExpiry.isExpired || selectedExpiry.isInvalidExpiry ? (
+              <div
+                role="alert"
+                className="rounded-xl bg-[#EF4444]/10 border border-[#EF4444]/35 p-3 flex items-start gap-2 text-[11px] text-[#b91c1c] dark:text-[#F07178]"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>
+                  {locale === 'fa'
+                    ? 'مهلت این سفارش به پایان رسیده است. ارسال هش تراکنش امکان‌پذیر نیست.'
+                    : 'This order has expired. Transaction submission is disabled.'}
+                </span>
+              </div>
+            ) : null}
 
             <div className="space-y-1.5">
               <label
@@ -284,20 +350,23 @@ export function OrdersHistoryView({
                 type="text"
                 dir="ltr"
                 required
+                disabled={txBlocked}
                 value={txHash}
                 onChange={(e) => setTxHash(e.target.value)}
                 placeholder={t.subscription.txHashPlaceholder}
-                className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-[var(--edge-bg-canvas)] border border-[var(--edge-border-strong)] focus:border-[var(--edge-gold-solid)] focus:outline-none text-xs font-mono text-[var(--edge-text-primary)]"
+                className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-[var(--edge-bg-canvas)] border border-[var(--edge-border-strong)] focus:border-[var(--edge-gold-solid)] focus:outline-none text-xs font-mono text-[var(--edge-text-primary)] disabled:opacity-50 disabled:cursor-not-allowed"
               />
             </div>
 
             {feedback ? (
               <p
-                role="status"
-                className={`text-xs ${
+                role={feedback.kind === 'err' ? 'alert' : 'status'}
+                className={`text-xs leading-relaxed ${
                   feedback.kind === 'ok'
                     ? 'text-[var(--edge-turquoise)]'
-                    : 'text-[var(--edge-danger-text)]'
+                    : feedback.kind === 'info'
+                      ? 'rounded-xl bg-[#EAB308]/10 border border-[#EAB308]/30 px-3 py-2 text-[var(--edge-warning)]'
+                      : 'text-[var(--edge-danger-text)]'
                 }`}
               >
                 {feedback.text}
@@ -309,7 +378,7 @@ export function OrdersHistoryView({
               variant="primary"
               fullWidth
               loading={submitting}
-              disabled={!txHash.trim()}
+              disabled={txBlocked || !txHash.trim()}
             >
               {submitting ? t.subscription.txSubmitting : t.subscription.submitTxCta}
             </ActionButton>

@@ -16,11 +16,8 @@ import {
   AlertTriangle,
   ArrowDown,
   Bell,
-  Check,
   ChevronDown,
   Clock,
-  Copy,
-  CreditCard,
   ExternalLink,
   Headphones,
   HelpCircle,
@@ -30,12 +27,10 @@ import {
   Loader2,
   Shield,
   ShieldCheck,
-  Smartphone,
   WifiOff,
 } from 'lucide-react';
-import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import {
-  FIXED_PLANS,
   OFFICIAL_CHANNEL_HANDLE,
   OFFICIAL_CHANNEL_URL,
   TELEGRAM_BOT_HANDLE,
@@ -52,7 +47,6 @@ import { getShellDictionary } from '../i18n/dictionaries';
 import {
   formatLocalizedDate,
   formatLocalizedNumber,
-  formatUsdcDisplay,
   type AppLocale,
 } from '../i18n/locale';
 import {
@@ -69,13 +63,23 @@ import {
 import {
   deriveAppConnectionState,
   deriveSubscriptionHeroState,
-  isPlanBestValue,
   type AppConnectionState,
   type DerivedAccountSummary,
   type SubscriptionHeroState,
 } from '../utils/accountData';
 import { AdminView } from './AdminView';
 import { NotificationsView } from './NotificationsView';
+import {
+  evaluateOrderExpiry,
+  resolveOrderPaymentDestination,
+} from './subscription/paymentDestination';
+import {
+  PaymentPageView,
+  type CheckoutFeedbackKind,
+} from './subscription/PaymentPageView';
+import { PlanDetailView } from './subscription/PlanDetailView';
+import { TxHashLookupBar } from './subscription/TxHashLookupBar';
+import { SubscriptionPlanCarousel } from './SubscriptionCarouselView';
 import { SupportCenterView } from './SupportCenterView';
 import { TrialHandoffView } from './TrialHandoffView';
 import { ActionButton, BottomSheet } from './ui';
@@ -89,7 +93,8 @@ export type ActivePortalModal =
   | { kind: 'faq' }
   | { kind: 'support' }
   | { kind: 'notifications' }
-  | { kind: 'checkout'; plan: PlanRecord }
+  | { kind: 'plan_detail'; plan: PlanRecord }
+  | { kind: 'checkout'; plan: PlanRecord; fromDetail?: boolean }
   | { kind: 'trial_handoff'; token?: string }
   | { kind: 'owner' };
 
@@ -297,8 +302,10 @@ export function SinglePagePortalView({
   const [activeOrder, setActiveOrder] = useState<OrderRecord | null>(null);
   const [txHash, setTxHash] = useState('');
   const [submittingTx, setSubmittingTx] = useState(false);
+  const creatingOrderRef = useRef(false);
+  const submittingTxRef = useRef(false);
   const [checkoutFeedback, setCheckoutFeedback] = useState<{
-    kind: 'ok' | 'err';
+    kind: CheckoutFeedbackKind;
     text: string;
   } | null>(null);
   const [copiedField, setCopiedField] = useState<string | null>(null);
@@ -308,7 +315,10 @@ export function SinglePagePortalView({
       triggerHaptic('light', webApp);
       setActiveModal((current) => {
         if (current?.kind === next.kind) {
-          if (next.kind === 'checkout' && current.kind === 'checkout') {
+          if (
+            (next.kind === 'checkout' && current.kind === 'checkout') ||
+            (next.kind === 'plan_detail' && current.kind === 'plan_detail')
+          ) {
             return next;
           }
           return current;
@@ -366,7 +376,11 @@ export function SinglePagePortalView({
   const showUnreadCount =
     isAuthenticated && notificationsLoaded && !notificationsError && unreadNotificationsCount > 0;
 
-  const handleOpenCheckout = (plan: PlanRecord) => {
+  const handleOpenPlanDetail = (plan: PlanRecord) => {
+    openModal({ kind: 'plan_detail', plan });
+  };
+
+  const handleOpenCheckout = (plan: PlanRecord, fromDetail = false) => {
     setCheckoutFeedback(null);
     setTxHash('');
     const matchingOpenOrder =
@@ -378,7 +392,7 @@ export function SinglePagePortalView({
             o.status === 'verifying')
       ) ?? null;
     setActiveOrder(matchingOpenOrder);
-    openModal({ kind: 'checkout', plan });
+    openModal({ kind: 'checkout', plan, fromDetail });
   };
 
   const handleContinuePendingOrder = () => {
@@ -397,6 +411,7 @@ export function SinglePagePortalView({
   };
 
   const handleCreateOrder = async (selectedPlan: PlanRecord) => {
+    if (creatingOrderRef.current) return;
     setCheckoutFeedback(null);
     if (!isAuthenticated) {
       setCheckoutFeedback({ kind: 'err', text: t.subscription.authRequiredCheckout });
@@ -413,6 +428,7 @@ export function SinglePagePortalView({
       return;
     }
 
+    creatingOrderRef.current = true;
     setCreatingOrder(true);
     try {
       const orderType = summary.state === 'active' ? 'renew' : 'new';
@@ -429,14 +445,22 @@ export function SinglePagePortalView({
       setCheckoutFeedback({ kind: 'err', text: (err as Error).message });
       triggerHaptic('error', webApp);
     } finally {
+      creatingOrderRef.current = false;
       setCreatingOrder(false);
     }
   };
 
   const handleSubmitTx = async (event: FormEvent) => {
     event.preventDefault();
-    if (!activeOrder || !txHash.trim()) return;
+    if (submittingTxRef.current || !activeOrder || !txHash.trim()) return;
+    const destination = resolveOrderPaymentDestination(activeOrder);
+    const expiry = evaluateOrderExpiry(activeOrder, Date.now());
+    if (destination.status !== 'verified' || expiry.isExpired || expiry.isInvalidExpiry) {
+      return;
+    }
+
     setCheckoutFeedback(null);
+    submittingTxRef.current = true;
     setSubmittingTx(true);
     try {
       const res = await apiClient.submitTx(activeOrder.order_code, txHash.trim());
@@ -444,16 +468,17 @@ export function SinglePagePortalView({
       setTxHash('');
       await onRefreshData();
       setCheckoutFeedback({
-        kind: 'ok',
+        kind: res.dryRunBlocked ? 'info' : 'ok',
         text: res.dryRunBlocked
           ? t.subscription.txSuccessDryRun
           : t.subscription.txSuccessLive,
       });
-      triggerHaptic('success', webApp);
+      triggerHaptic(res.dryRunBlocked ? 'selection' : 'success', webApp);
     } catch (err) {
       setCheckoutFeedback({ kind: 'err', text: (err as Error).message });
       triggerHaptic('error', webApp);
     } finally {
+      submittingTxRef.current = false;
       setSubmittingTx(false);
     }
   };
@@ -483,12 +508,7 @@ export function SinglePagePortalView({
     }
   };
 
-  const exactPayable = activeOrder
-    ? (
-        (activeOrder.payable_amount_usdc_micro ?? activeOrder.expected_amount_usdc_micro) /
-        1_000_000
-      ).toFixed(6)
-    : null;
+  const isRenewal = heroState === 'ACTIVE PRO' || heroState === 'EXPIRED';
 
   const activeFooterModal: FooterModalKind | null =
     activeModal &&
@@ -792,7 +812,7 @@ export function SinglePagePortalView({
           </div>
         </section>
 
-        {/* 4. Plans Grid */}
+        {/* 4. Compact TX Hash Check Bar + Premium Horizontal Plan Carousel */}
         <section
           id="edge-plans-section"
           data-testid="plans-section"
@@ -807,109 +827,16 @@ export function SinglePagePortalView({
             </p>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-            {plans.map((plan) => {
-              const spec = FIXED_PLANS.find((f) => f.code === plan.code);
-              const bestValue = isPlanBestValue(plan);
-              const planName = locale === 'fa' ? plan.name_fa : plan.name_en;
-              const deviceLabel =
-                plan.max_devices === 1
-                  ? copy.plans.deviceSingular
-                  : copy.plans.devicePlural;
+          <TxHashLookupBar locale={locale} paymentMode={config?.paymentMode} />
 
-              return (
-                <article
-                  key={plan.code}
-                  data-testid={`plan-card-${plan.code}`}
-                  data-best-value={bestValue ? 'true' : 'false'}
-                  className={`rounded-2xl p-5 border flex flex-col justify-between gap-4 transition-[border-color,transform] duration-150 ${
-                    bestValue
-                      ? 'edge-portal-best-card border-[var(--edge-border-gold)]'
-                      : 'edge-portal-card border-[var(--edge-border-subtle)] hover:border-[var(--edge-border-strong)]'
-                  }`}
-                >
-                  <div className="space-y-3.5">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0 space-y-1">
-                        {bestValue ? (
-                          <span
-                            dir="ltr"
-                            data-testid="best-value-label"
-                            className="inline-block text-[11px] font-bold tracking-[0.08em] text-[#9a7411] dark:text-[#F0D27A]"
-                          >
-                            {copy.plans.bestValueBadge}
-                          </span>
-                        ) : null}
-                        <h3 className="text-base font-semibold text-[var(--edge-text-primary)]">
-                          {planName}
-                        </h3>
-                      </div>
-
-                      {spec && spec.savingsPercent > 0 ? (
-                        <span className="text-xs font-medium text-[#0b6f6a] dark:text-[#55D6C8] tabular-nums shrink-0">
-                          {copy.plans.savingsPrefix}{' '}
-                          {formatLocalizedNumber(spec.savingsPercent, locale)}%
-                        </span>
-                      ) : null}
-                    </div>
-
-                    <div className="flex items-baseline gap-1.5" dir="ltr">
-                      <span className="text-2xl sm:text-3xl font-bold font-mono tabular-nums text-[#9a7411] dark:text-[#F0D27A]">
-                        {formatUsdcDisplay(plan.price_usd_display)}
-                      </span>
-                    </div>
-
-                    <ul className="space-y-2 pt-3 border-t border-[var(--edge-border-subtle)] text-xs text-[var(--edge-text-secondary)]">
-                      <li className="flex items-center gap-2">
-                        <Check
-                          className="w-3.5 h-3.5 text-[#0e8a83] dark:text-[#20B2AA] shrink-0"
-                          aria-hidden="true"
-                        />
-                        <span className="tabular-nums">
-                          {formatLocalizedNumber(plan.duration_days, locale)}{' '}
-                          {copy.plans.daysUnit}
-                        </span>
-                      </li>
-                      <li className="flex items-center gap-2">
-                        <Smartphone
-                          className="w-3.5 h-3.5 text-[#0e8a83] dark:text-[#20B2AA] shrink-0"
-                          aria-hidden="true"
-                        />
-                        <span className="tabular-nums">
-                          {formatLocalizedNumber(plan.max_devices, locale)} {deviceLabel}
-                        </span>
-                      </li>
-                      <li className="flex items-center gap-2">
-                        <ShieldCheck
-                          className="w-3.5 h-3.5 text-[#9a7411] dark:text-[#D4AF37] shrink-0"
-                          aria-hidden="true"
-                        />
-                        <span>{renderBidiText(copy.plans.featureRsa, locale)}</span>
-                      </li>
-                      <li className="flex items-center gap-2">
-                        <CreditCard
-                          className="w-3.5 h-3.5 text-[#0e8a83] dark:text-[#20B2AA] shrink-0"
-                          aria-hidden="true"
-                        />
-                        <span>{renderBidiText(copy.plans.featurePolygon, locale)}</span>
-                      </li>
-                    </ul>
-                  </div>
-
-                  <ActionButton
-                    variant={bestValue ? 'primary' : 'secondary'}
-                    fullWidth
-                    data-testid={`select-plan-${plan.code}`}
-                    onClick={() => handleOpenCheckout(plan)}
-                  >
-                    {heroState === 'ACTIVE PRO' || heroState === 'EXPIRED'
-                      ? copy.plans.renewCta
-                      : copy.plans.selectCta}
-                  </ActionButton>
-                </article>
-              );
-            })}
-          </div>
+          <SubscriptionPlanCarousel
+            locale={locale}
+            plans={plans}
+            isRenewal={isRenewal}
+            pauseAutoAdvance={activeModal !== null}
+            webApp={webApp}
+            onSelectPlan={handleOpenPlanDetail}
+          />
 
           {catalogSource !== 'backend' ? (
             <p className="text-[11px] text-[var(--edge-text-muted)] text-center">
@@ -1218,7 +1145,33 @@ export function SinglePagePortalView({
         />
       </BottomSheet>
 
-      {/* Plan Checkout Modal (preserves full existing Order Creation + TxID Submission flow) */}
+      {/* Dedicated Plan Detail Modal */}
+      <BottomSheet
+        open={activeModal?.kind === 'plan_detail'}
+        onClose={closeModal}
+        title={
+          activeModal?.kind === 'plan_detail'
+            ? locale === 'fa'
+              ? `جزئیات ${activeModal.plan.name_fa}`
+              : `${activeModal.plan.name_en} Details`
+            : ''
+        }
+        closeLabel={copy.modals.close}
+        dataTestId="modal-plan-detail"
+      >
+        {activeModal?.kind === 'plan_detail' ? (
+          <PlanDetailView
+            locale={locale}
+            plan={activeModal.plan}
+            isRenewal={isRenewal}
+            onContinueToPayment={(selected) => handleOpenCheckout(selected, true)}
+            onBack={closeModal}
+            onOpenSupport={() => openModal({ kind: 'support' })}
+          />
+        ) : null}
+      </BottomSheet>
+
+      {/* Dedicated Payment Page Modal (preserves full existing Order Creation + TxID Submission flow) */}
       <BottomSheet
         open={activeModal?.kind === 'checkout'}
         onClose={closeModal}
@@ -1233,194 +1186,29 @@ export function SinglePagePortalView({
         dataTestId="modal-checkout"
       >
         {activeModal?.kind === 'checkout' ? (
-          <div className="space-y-4">
-            {!activeOrder ? (
-              <>
-                <div className="rounded-xl bg-[var(--edge-surface-2)] border border-[var(--edge-border-subtle)] p-3.5 flex items-center justify-between gap-3">
-                  <div>
-                    <div className="text-sm font-semibold text-[var(--edge-text-primary)]">
-                      {locale === 'fa' ? activeModal.plan.name_fa : activeModal.plan.name_en}
-                    </div>
-                    <div className="text-xs text-[var(--edge-text-secondary)] tabular-nums">
-                      {formatLocalizedNumber(activeModal.plan.duration_days, locale)}{' '}
-                      {locale === 'fa' ? 'روز' : 'days'} ·{' '}
-                      {formatLocalizedNumber(activeModal.plan.max_devices, locale)}{' '}
-                      {activeModal.plan.max_devices === 1
-                        ? copy.plans.deviceSingular
-                        : copy.plans.devicePlural}
-                    </div>
-                  </div>
-                  <div dir="ltr" className="text-base font-bold font-mono text-[#9a7411] dark:text-[#F0D27A]">
-                    ${activeModal.plan.price_usd_display}
-                  </div>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="portalCheckoutSenderWallet"
-                    className="block text-xs font-medium text-[var(--edge-text-primary)]"
-                  >
-                    {t.subscription.senderWalletLabel}
-                  </label>
-                  <input
-                    id="portalCheckoutSenderWallet"
-                    type="text"
-                    dir="ltr"
-                    value={senderWallet}
-                    onChange={(e) => setSenderWallet(e.target.value)}
-                    placeholder={t.subscription.senderWalletPlaceholder}
-                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-[var(--edge-bg-canvas)] border border-[var(--edge-border-strong)] focus:border-[#D4AF37] focus:outline-none text-xs font-mono text-[var(--edge-text-primary)]"
-                  />
-                  <p className="text-xs text-[var(--edge-text-secondary)]">
-                    {config?.paymentMode === 'LIVE'
-                      ? t.subscription.walletHintRequired
-                      : t.subscription.walletHintOptional}
-                  </p>
-                </div>
-
-                {checkoutFeedback ? (
-                  <p
-                    role="alert"
-                    className={`text-xs leading-relaxed ${
-                      checkoutFeedback.kind === 'ok'
-                        ? 'text-[#0b6f6a] dark:text-[#55D6C8]'
-                        : 'text-[#b91c1c] dark:text-[#F07178]'
-                    }`}
-                  >
-                    {checkoutFeedback.text}
-                  </p>
-                ) : null}
-
-                <ActionButton
-                  variant="primary"
-                  fullWidth
-                  loading={creatingOrder}
-                  onClick={() => void handleCreateOrder(activeModal.plan)}
-                >
-                  {summary.state === 'active'
-                    ? copy.plans.renewCta
-                    : copy.plans.selectCta}
-                </ActionButton>
-              </>
-            ) : (
-              <form onSubmit={handleSubmitTx} className="space-y-4">
-                <div className="rounded-xl bg-[var(--edge-surface-2)] border border-[var(--edge-border-gold)] p-3.5 space-y-2.5 text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[var(--edge-text-secondary)]">Order</span>
-                    <code dir="ltr" className="font-mono font-semibold text-[var(--edge-text-primary)]">
-                      {activeOrder.order_code}
-                    </code>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[var(--edge-text-secondary)]">
-                      {t.subscription.exactPayableLabel}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => exactPayable && void copyText('amount', exactPayable)}
-                      className="inline-flex items-center gap-1.5 font-mono font-bold text-[#9a7411] dark:text-[#F0D27A]"
-                      dir="ltr"
-                    >
-                      <span>{exactPayable} USDC</span>
-                      {copiedField === 'amount' ? (
-                        <Check className="w-3.5 h-3.5 text-[#20B2AA]" />
-                      ) : (
-                        <Copy className="w-3.5 h-3.5" />
-                      )}
-                    </button>
-                  </div>
-                </div>
-
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-[var(--edge-text-secondary)]">
-                      {t.subscription.destinationWalletLabel}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => void copyText('wallet', activeOrder.destination_wallet)}
-                      className="text-[#9a7411] dark:text-[#F0D27A] hover:underline"
-                    >
-                      {copiedField === 'wallet' ? t.common.copied : t.common.copy}
-                    </button>
-                  </div>
-                  <code
-                    dir="ltr"
-                    className="block p-2.5 rounded-xl bg-[var(--edge-bg-canvas)] border border-[var(--edge-border-subtle)] font-mono text-[11px] break-all text-[var(--edge-text-primary)]"
-                  >
-                    {activeOrder.destination_wallet}
-                  </code>
-                </div>
-
-                {config?.network.usdcContractAddress ? (
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="text-[var(--edge-text-secondary)]">
-                        {t.subscription.usdcContractLabel}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void copyText('contract', config.network.usdcContractAddress)
-                        }
-                        className="text-[#0b6f6a] dark:text-[#55D6C8] hover:underline"
-                      >
-                        {copiedField === 'contract' ? t.common.copied : t.common.copy}
-                      </button>
-                    </div>
-                    <code
-                      dir="ltr"
-                      className="block p-2.5 rounded-xl bg-[var(--edge-bg-canvas)] border border-[var(--edge-border-subtle)] font-mono text-[11px] break-all text-[var(--edge-text-secondary)]"
-                    >
-                      {config.network.usdcContractAddress}
-                    </code>
-                  </div>
-                ) : null}
-
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="portalCheckoutTxHash"
-                    className="block text-xs font-medium text-[var(--edge-text-primary)]"
-                  >
-                    {t.subscription.txHashLabel}
-                  </label>
-                  <input
-                    id="portalCheckoutTxHash"
-                    type="text"
-                    dir="ltr"
-                    required
-                    value={txHash}
-                    onChange={(e) => setTxHash(e.target.value)}
-                    placeholder={t.subscription.txHashPlaceholder}
-                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-[var(--edge-bg-canvas)] border border-[var(--edge-border-strong)] focus:border-[#D4AF37] focus:outline-none text-xs font-mono text-[var(--edge-text-primary)]"
-                  />
-                </div>
-
-                {checkoutFeedback ? (
-                  <p
-                    role="status"
-                    className={`text-xs leading-relaxed ${
-                      checkoutFeedback.kind === 'ok'
-                        ? 'text-[#0b6f6a] dark:text-[#55D6C8]'
-                        : 'text-[#b91c1c] dark:text-[#F07178]'
-                    }`}
-                  >
-                    {checkoutFeedback.text}
-                  </p>
-                ) : null}
-
-                <ActionButton
-                  type="submit"
-                  variant="primary"
-                  fullWidth
-                  loading={submittingTx}
-                  disabled={!txHash.trim()}
-                >
-                  {submittingTx ? t.subscription.txSubmitting : t.subscription.submitTxCta}
-                </ActionButton>
-              </form>
-            )}
-          </div>
+          <PaymentPageView
+            locale={locale}
+            plan={activeModal.plan}
+            config={config}
+            activeOrder={activeOrder}
+            senderWallet={senderWallet}
+            onSenderWalletChange={setSenderWallet}
+            creatingOrder={creatingOrder}
+            onCreateOrder={handleCreateOrder}
+            txHash={txHash}
+            onTxHashChange={setTxHash}
+            submittingTx={submittingTx}
+            onSubmitTx={handleSubmitTx}
+            checkoutFeedback={checkoutFeedback}
+            copiedField={copiedField}
+            onCopy={copyText}
+            isRenewal={isRenewal}
+            onBackToDetail={
+              activeModal.fromDetail
+                ? () => openModal({ kind: 'plan_detail', plan: activeModal.plan })
+                : undefined
+            }
+          />
         ) : null}
       </BottomSheet>
 

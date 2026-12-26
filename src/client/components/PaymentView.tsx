@@ -1,8 +1,14 @@
-import { Check, Copy } from 'lucide-react';
-import { useState } from 'react';
+import { AlertTriangle, Check, Copy, ShieldAlert } from 'lucide-react';
+import { useEffect, useState } from 'react';
 import type { OrderRecord } from '../../shared/types';
 import { apiClient, type PublicConfigResponse } from '../api';
 import { copy, type Locale, type NavSection } from '../i18n';
+import {
+  APPROVED_NETWORK_TOKEN_LABEL,
+  APPROVED_UI_DESTINATION_WALLET,
+  evaluateOrderExpiry,
+  resolveOrderPaymentDestination,
+} from './subscription/paymentDestination';
 
 interface PaymentViewProps {
   locale: Locale;
@@ -30,11 +36,26 @@ export function PaymentView({
   const t = copy[locale];
   const [txHash, setTxHash] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [feedback, setFeedback] = useState<{ type: 'ok' | 'info' | 'err'; text: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const activeOrder =
     orders.find((o) => o.order_code === selectedOrderCode) ?? orders[0] ?? null;
+  const destination = resolveOrderPaymentDestination(activeOrder);
+  const expiry = evaluateOrderExpiry(activeOrder, nowMs);
+  const txBlocked =
+    !activeOrder ||
+    destination.status !== 'verified' ||
+    expiry.isExpired ||
+    expiry.isInvalidExpiry;
+
+  useEffect(() => {
+    if (!expiry.hasRealExpiry) return;
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [expiry.hasRealExpiry, expiry.expiresAtMs]);
 
   const copyText = async (key: string, value: string) => {
     try {
@@ -48,7 +69,12 @@ export function PaymentView({
 
   const handleSubmitTx = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeOrder) return;
+    if (!activeOrder || submitting) return;
+    const latestDest = resolveOrderPaymentDestination(activeOrder);
+    const latestExpiry = evaluateOrderExpiry(activeOrder, Date.now());
+    if (latestDest.status !== 'verified' || latestExpiry.isExpired || latestExpiry.isInvalidExpiry) {
+      return;
+    }
     setFeedback(null);
     setSubmitting(true);
     try {
@@ -56,14 +82,14 @@ export function PaymentView({
       await onTxSubmitted();
       setTxHash('');
       setFeedback({
-        type: 'ok',
+        type: res.dryRunBlocked ? 'info' : 'ok',
         text: res.dryRunBlocked
           ? locale === 'fa'
-            ? `هش تراکنش در حالت DRY_RUN بررسی و ثبت شد (${res.payment.status}). تسویه واقعی غیرفعال است.`
-            : `TxID validated and recorded in DRY_RUN (${res.payment.status}). Live settlement is disabled.`
+            ? 'درخواست در حالت آزمایشی ثبت شد. این عملیات به معنی تأیید تراکنش در شبکه بلاکچین یا فعال‌سازی اشتراک نیست.'
+            : 'Request recorded in DRY_RUN mode. This does not mean the transaction was verified on-chain or the subscription was activated.'
           : locale === 'fa'
-          ? 'هش تراکنش با موفقیت در صف تأیید Polygon PoS قرار گرفت.'
-          : 'Transaction hash queued for Polygon PoS on-chain verification.',
+            ? 'هش تراکنش با موفقیت در صف تأیید Polygon PoS قرار گرفت.'
+            : 'Transaction hash queued for Polygon PoS on-chain verification.',
       });
     } catch (err) {
       setFeedback({ type: 'err', text: (err as Error).message });
@@ -189,63 +215,59 @@ export function PaymentView({
               </span>
             </div>
 
-            <div className="px-6 py-4 space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs text-[#9CA3AF]">{t.payment.destinationLabel}</span>
-                <button
-                  type="button"
-                  onClick={() => copyText('dest', activeOrder.destination_wallet)}
-                  className="inline-flex items-center gap-1 text-xs text-[#D4AF37] hover:underline"
-                >
-                  {copiedKey === 'dest' ? (
-                    <>
-                      <Check className="w-3.5 h-3.5 text-[#14B8A6]" />
-                      <span>{t.copied}</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5" />
-                      <span>{t.copy}</span>
-                    </>
-                  )}
-                </button>
-              </div>
-              <code
-                dir="ltr"
-                className="block p-3 rounded-lg bg-[#07090F] border border-[#1F2C47] font-mono text-xs text-[#D4AF37] break-all"
-              >
-                {activeOrder.destination_wallet}
-              </code>
+            <div className="px-6 py-3.5 flex items-center justify-between gap-4 text-xs">
+              <span className="text-[#9CA3AF]">
+                {locale === 'fa' ? 'شبکه و توکن' : 'Network & Token'}
+              </span>
+              <span dir="ltr" className="font-mono text-[#2DD4BF]">
+                {APPROVED_NETWORK_TOKEN_LABEL}
+              </span>
             </div>
 
-            <div className="px-6 py-4 space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs text-[#9CA3AF]">{t.payment.contractLabel}</span>
-                <button
-                  type="button"
-                  onClick={() => copyText('contract', config.network.usdcContractAddress)}
-                  className="inline-flex items-center gap-1 text-xs text-[#2DD4BF] hover:underline"
-                >
-                  {copiedKey === 'contract' ? (
-                    <>
-                      <Check className="w-3.5 h-3.5 text-[#14B8A6]" />
-                      <span>{t.copied}</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5" />
-                      <span>{t.copy}</span>
-                    </>
-                  )}
-                </button>
+            {destination.status === 'mismatch' ? (
+              <div className="px-6 py-4 space-y-2 text-xs text-[#FCA5A5]" role="alert">
+                <div className="flex items-start gap-2 font-semibold">
+                  <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>
+                    {locale === 'fa'
+                      ? 'پرداخت متوقف شد: مغایرت آدرس کیف پول مقصد سفارش'
+                      : 'Payment halted: order destination wallet mismatch'}
+                  </span>
+                </div>
+                <div dir="ltr" className="font-mono text-[11px] text-[#9CA3AF] break-all">
+                  {APPROVED_UI_DESTINATION_WALLET}
+                </div>
               </div>
-              <code
-                dir="ltr"
-                className="block p-3 rounded-lg bg-[#07090F] border border-[#1F2C47] font-mono text-xs text-[#CBD5E1] break-all"
-              >
-                {config.network.usdcContractAddress}
-              </code>
-            </div>
+            ) : destination.status === 'verified' ? (
+              <div className="px-6 py-4 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs text-[#9CA3AF]">{t.payment.destinationLabel}</span>
+                  <button
+                    type="button"
+                    onClick={() => copyText('dest', destination.displayAddress)}
+                    className="min-h-[44px] inline-flex items-center gap-1 text-xs text-[#D4AF37] hover:underline"
+                  >
+                    {copiedKey === 'dest' ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-[#14B8A6]" />
+                        <span>{t.copied}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>{t.copy}</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+                <code
+                  dir="ltr"
+                  className="block p-3 rounded-lg bg-[#07090F] border border-[#1F2C47] font-mono text-xs text-[#D4AF37] break-all"
+                >
+                  {destination.displayAddress}
+                </code>
+              </div>
+            ) : null}
           </div>
         </section>
 
@@ -257,6 +279,20 @@ export function PaymentView({
           </div>
 
           <form onSubmit={handleSubmitTx} className="space-y-4">
+            {expiry.isExpired || expiry.isInvalidExpiry ? (
+              <div
+                role="alert"
+                className="p-3 rounded-lg text-xs border bg-[#2A1215] border-[#7F1D1D] text-[#FCA5A5] flex items-start gap-2"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>
+                  {locale === 'fa'
+                    ? 'مهلت این سفارش به پایان رسیده است. ارسال هش تراکنش امکان‌پذیر نیست.'
+                    : 'This order has expired. Transaction submission is disabled.'}
+                </span>
+              </div>
+            ) : null}
+
             <div className="space-y-1.5">
               <label htmlFor="txHashInput" className="block text-xs font-medium text-[#CBD5E1]">
                 Polygon PoS Transaction Hash (TxID)
@@ -269,16 +305,20 @@ export function PaymentView({
                 onChange={(e) => setTxHash(e.target.value)}
                 placeholder={t.payment.txPlaceholder}
                 required
-                className="w-full px-3.5 py-2.5 rounded-lg bg-[#07090F] border border-[#1F2C47] focus:border-[#D4AF37] focus:outline-none text-xs font-mono text-[#F3F4F6] placeholder:text-[#475569]"
+                disabled={txBlocked}
+                className="w-full px-3.5 py-2.5 rounded-lg bg-[#07090F] border border-[#1F2C47] focus:border-[#D4AF37] focus:outline-none text-xs font-mono text-[#F3F4F6] placeholder:text-[#475569] disabled:opacity-50"
               />
             </div>
 
             {feedback && (
               <div
+                role={feedback.type === 'err' ? 'alert' : 'status'}
                 className={`p-3.5 rounded-lg text-xs border leading-relaxed ${
                   feedback.type === 'ok'
                     ? 'bg-[#092420] border-[#14B8A6]/40 text-[#99F6E4]'
-                    : 'bg-[#2A1215] border-[#7F1D1D] text-[#FCA5A5]'
+                    : feedback.type === 'info'
+                      ? 'bg-[#EAB308]/10 border-[#EAB308]/35 text-[#FDE68A]'
+                      : 'bg-[#2A1215] border-[#7F1D1D] text-[#FCA5A5]'
                 }`}
               >
                 {feedback.text}
@@ -287,7 +327,7 @@ export function PaymentView({
 
             <button
               type="submit"
-              disabled={submitting || !txHash.trim()}
+              disabled={submitting || txBlocked || !txHash.trim()}
               className="w-full py-2.5 px-4 rounded-lg bg-[#D4AF37] hover:bg-[#E5C454] text-[#07090F] text-sm font-semibold transition-colors disabled:opacity-50 whitespace-nowrap"
             >
               {submitting ? t.payment.txSubmitting : t.payment.txSubmit}

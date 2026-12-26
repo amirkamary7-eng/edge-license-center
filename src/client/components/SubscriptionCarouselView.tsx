@@ -1,15 +1,17 @@
 import {
-  Check,
   ChevronLeft,
   ChevronRight,
-  Copy,
-  CreditCard,
-  ShieldCheck,
+  Smartphone,
   Sparkles,
-  Zap,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { FIXED_PLANS } from '../../shared/constants';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+} from 'react';
 import type { AuthSessionResponse, OrderRecord, PlanRecord } from '../../shared/types';
 import { apiClient, type PublicConfigResponse } from '../api';
 import { getShellDictionary } from '../i18n/dictionaries';
@@ -20,22 +22,22 @@ import {
   type AppLocale,
 } from '../i18n/locale';
 import type { SecondaryRoute } from '../navigation/router';
-import { triggerHaptic } from '../telegram/webAppBridge';
+import { triggerHaptic, type TelegramWebAppLike } from '../telegram/webAppBridge';
 import type { DerivedAccountSummary } from '../utils/accountData';
+import {
+  evaluateOrderExpiry,
+  resolveOrderPaymentDestination,
+} from './subscription/paymentDestination';
+import {
+  PaymentPageView,
+  type CheckoutFeedbackKind,
+} from './subscription/PaymentPageView';
+import { PlanDetailView } from './subscription/PlanDetailView';
+import { TxHashLookupBar } from './subscription/TxHashLookupBar';
 import { ActionButton, BottomSheet, StatusIndicator, SurfaceCard } from './ui';
 
 export const SUBSCRIPTION_CAROUSEL_INTERVAL_MS = 5000;
-
-export interface SubscriptionCarouselViewProps {
-  locale: AppLocale;
-  session: AuthSessionResponse | null;
-  config: PublicConfigResponse | null;
-  plans: PlanRecord[];
-  orders: OrderRecord[];
-  summary: DerivedAccountSummary;
-  onRefreshData: () => Promise<void>;
-  onPushRoute: (route: SecondaryRoute) => void;
-}
+export const MANUAL_INTERACTION_RESUME_DELAY_MS = 6500;
 
 export function prefersReducedMotion(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
@@ -51,6 +53,516 @@ export function getNextCarouselIndex(current: number, length: number, step: 1 | 
   return (current + step + length) % length;
 }
 
+/**
+ * Scrolls ONLY the horizontal carousel track to center `card`, avoiding vertical
+ * window jumps that `card.scrollIntoView()` can cause on mobile WebViews.
+ */
+function scrollTrackToCenterCard(
+  track: HTMLDivElement | null,
+  index: number,
+  behavior: ScrollBehavior
+): void {
+  if (!track || !track.children) return;
+  const card = track.children[index] as HTMLElement | undefined;
+  if (!card) return;
+  if (typeof track.getBoundingClientRect !== 'function' || typeof card.getBoundingClientRect !== 'function') {
+    return;
+  }
+  const trackRect = track.getBoundingClientRect();
+  const cardRect = card.getBoundingClientRect();
+  if (trackRect.width <= 0 || cardRect.width <= 0) return;
+  const delta = cardRect.left + cardRect.width / 2 - (trackRect.left + trackRect.width / 2);
+  if (typeof track.scrollBy === 'function') {
+    try {
+      track.scrollBy({ left: delta, behavior });
+      return;
+    } catch {
+      // Fallback below
+    }
+  }
+  track.scrollLeft += delta;
+}
+
+export interface SubscriptionPlanCarouselProps {
+  locale: AppLocale;
+  plans: PlanRecord[];
+  isRenewal?: boolean;
+  pauseAutoAdvance?: boolean;
+  webApp?: TelegramWebAppLike | null;
+  onSelectPlan: (plan: PlanRecord) => void;
+}
+
+/**
+ * Reusable compact horizontal floating plan carousel (Phase BOT 1.3.B hardened):
+ * - Auto-advances every 5s via a single managed interval unless paused or reduced-motion is active.
+ * - Initial mount immediately centers `EDGE_12M` horizontally so active card, dot, and glow match from frame 1.
+ * - Live-subscribes to OS `prefers-reduced-motion` changes during the session.
+ * - Independent hover/focus/manual-cooldown pause flags so `mouseLeave` / `blur` never bypass an active cooldown.
+ * - 44x44px minimum touch targets on pagination dots and prev/next controls; keyboard-accessible cards (Enter/Space)
+ *   without nested interactive buttons, plus double-activation lock.
+ */
+export function SubscriptionPlanCarousel({
+  locale,
+  plans,
+  isRenewal = false,
+  pauseAutoAdvance = false,
+  webApp,
+  onSelectPlan,
+}: SubscriptionPlanCarouselProps) {
+  const t = getShellDictionary(locale);
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  const programmaticScrollRef = useRef(false);
+  const didInitialAlignRef = useRef(false);
+  const selectLockRef = useRef(false);
+
+  // Separate pause sources prevent mouseLeave / blur from canceling a manual cooldown timer
+  const hoverPausedRef = useRef(false);
+  const focusPausedRef = useRef(false);
+  const pointerDownRef = useRef(false);
+  const cooldownActiveRef = useRef(false);
+
+  const autoAdvanceTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const resumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const programmaticResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const selectLockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const [activeIndex, setActiveIndex] = useState<number>(() => {
+    const bestIdx = plans.findIndex((plan) => plan.code === 'EDGE_12M');
+    return bestIdx >= 0 ? bestIdx : 0;
+  });
+  const [isPaused, setIsPaused] = useState(false);
+  const [reducedMotion, setReducedMotion] = useState<boolean>(() => prefersReducedMotion());
+
+  // Live subscription to prefers-reduced-motion changes
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    let mql: MediaQueryList | null = null;
+    try {
+      mql = window.matchMedia('(prefers-reduced-motion: reduce)');
+    } catch {
+      return;
+    }
+    setReducedMotion(mql.matches);
+    const handleChange = (event: MediaQueryListEvent) => {
+      setReducedMotion(event.matches);
+    };
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', handleChange);
+      return () => mql?.removeEventListener('change', handleChange);
+    }
+    if (typeof mql.addListener === 'function') {
+      mql.addListener(handleChange);
+      return () => mql?.removeListener(handleChange);
+    }
+    return undefined;
+  }, []);
+
+  const syncPauseState = useCallback(() => {
+    const nextPaused =
+      hoverPausedRef.current ||
+      focusPausedRef.current ||
+      pointerDownRef.current ||
+      cooldownActiveRef.current;
+    setIsPaused(nextPaused);
+  }, []);
+
+  const startCooldown = useCallback(() => {
+    if (resumeTimerRef.current) {
+      clearTimeout(resumeTimerRef.current);
+      resumeTimerRef.current = null;
+    }
+    cooldownActiveRef.current = true;
+    syncPauseState();
+    resumeTimerRef.current = setTimeout(() => {
+      cooldownActiveRef.current = false;
+      resumeTimerRef.current = null;
+      syncPauseState();
+    }, MANUAL_INTERACTION_RESUME_DELAY_MS);
+  }, [syncPauseState]);
+
+  const holdManualPause = useCallback(() => {
+    if (resumeTimerRef.current) {
+      clearTimeout(resumeTimerRef.current);
+      resumeTimerRef.current = null;
+    }
+    cooldownActiveRef.current = true;
+    syncPauseState();
+  }, [syncPauseState]);
+
+  // Clear all timers strictly on unmount
+  useEffect(() => {
+    return () => {
+      if (autoAdvanceTimerRef.current) clearInterval(autoAdvanceTimerRef.current);
+      if (resumeTimerRef.current) clearTimeout(resumeTimerRef.current);
+      if (scrollSyncTimerRef.current) clearTimeout(scrollSyncTimerRef.current);
+      if (programmaticResetTimerRef.current) clearTimeout(programmaticResetTimerRef.current);
+      if (selectLockTimerRef.current) clearTimeout(selectLockTimerRef.current);
+    };
+  }, []);
+
+  // Clamp activeIndex if plans list changes dynamically
+  useEffect(() => {
+    if (plans.length === 0) return;
+    setActiveIndex((prev) => (prev >= plans.length ? 0 : prev));
+  }, [plans.length]);
+
+  const alignToIndex = useCallback((index: number, behavior: ScrollBehavior) => {
+    programmaticScrollRef.current = true;
+    scrollTrackToCenterCard(trackRef.current, index, behavior);
+    if (programmaticResetTimerRef.current) {
+      clearTimeout(programmaticResetTimerRef.current);
+    }
+    programmaticResetTimerRef.current = setTimeout(
+      () => {
+        programmaticScrollRef.current = false;
+        programmaticResetTimerRef.current = null;
+      },
+      behavior === 'auto' ? 80 : 450
+    );
+  }, []);
+
+  // Initial mount horizontal alignment so EDGE_12M is visible immediately on narrow screens
+  useEffect(() => {
+    if (didInitialAlignRef.current || plans.length === 0) return;
+    didInitialAlignRef.current = true;
+    const rafId =
+      typeof requestAnimationFrame === 'function'
+        ? requestAnimationFrame(() => alignToIndex(activeIndex, 'auto'))
+        : null;
+    if (rafId === null) {
+      alignToIndex(activeIndex, 'auto');
+    }
+    return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+      }
+    };
+  }, [plans.length, activeIndex, alignToIndex]);
+
+  // Re-align on programmatic activeIndex updates (auto-advance / dots / prev / next)
+  useEffect(() => {
+    if (!programmaticScrollRef.current) return;
+    alignToIndex(activeIndex, reducedMotion ? 'auto' : 'smooth');
+  }, [activeIndex, reducedMotion, alignToIndex]);
+
+  // Single managed auto-advance interval (never spawns duplicate intervals)
+  useEffect(() => {
+    if (autoAdvanceTimerRef.current) {
+      clearInterval(autoAdvanceTimerRef.current);
+      autoAdvanceTimerRef.current = null;
+    }
+    if (plans.length <= 1 || isPaused || reducedMotion || pauseAutoAdvance) {
+      return undefined;
+    }
+    autoAdvanceTimerRef.current = setInterval(() => {
+      programmaticScrollRef.current = true;
+      setActiveIndex((prev) => getNextCarouselIndex(prev, plans.length, 1));
+    }, SUBSCRIPTION_CAROUSEL_INTERVAL_MS);
+    return () => {
+      if (autoAdvanceTimerRef.current) {
+        clearInterval(autoAdvanceTimerRef.current);
+        autoAdvanceTimerRef.current = null;
+      }
+    };
+  }, [plans.length, isPaused, reducedMotion, pauseAutoAdvance]);
+
+  // Sync activeIndex when the user manually swipes horizontally (direction-agnostic RTL & LTR)
+  const handleTrackScroll = () => {
+    if (programmaticScrollRef.current) return;
+    holdManualPause();
+    if (scrollSyncTimerRef.current) clearTimeout(scrollSyncTimerRef.current);
+    scrollSyncTimerRef.current = setTimeout(() => {
+      const track = trackRef.current;
+      if (!track) return;
+      const trackRect = track.getBoundingClientRect();
+      const trackCenter = trackRect.left + trackRect.width / 2;
+      let closestIdx = 0;
+      let closestDist = Number.POSITIVE_INFINITY;
+      Array.from(track.children).forEach((child, idx) => {
+        const rect = (child as HTMLElement).getBoundingClientRect();
+        const center = rect.left + rect.width / 2;
+        const dist = Math.abs(center - trackCenter);
+        if (dist < closestDist) {
+          closestDist = dist;
+          closestIdx = idx;
+        }
+      });
+      setActiveIndex(closestIdx);
+      scrollSyncTimerRef.current = null;
+      if (!pointerDownRef.current) {
+        startCooldown();
+      }
+    }, 120);
+  };
+
+  const handleJumpTo = (index: number) => {
+    programmaticScrollRef.current = true;
+    setActiveIndex(index);
+    startCooldown();
+    triggerHaptic('selection', webApp);
+  };
+
+  const handleCardSelect = (plan: PlanRecord, index: number) => {
+    if (selectLockRef.current) return;
+    selectLockRef.current = true;
+    if (selectLockTimerRef.current) clearTimeout(selectLockTimerRef.current);
+    selectLockTimerRef.current = setTimeout(() => {
+      selectLockRef.current = false;
+      selectLockTimerRef.current = null;
+    }, 320);
+
+    programmaticScrollRef.current = true;
+    setActiveIndex(index);
+    startCooldown();
+    triggerHaptic('light', webApp);
+    onSelectPlan(plan);
+  };
+
+  const handleCardKeyDown = (
+    event: KeyboardEvent<HTMLElement>,
+    plan: PlanRecord,
+    index: number
+  ) => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      handleCardSelect(plan, index);
+    }
+  };
+
+  if (plans.length === 0) {
+    return null;
+  }
+
+  return (
+    <div
+      role="region"
+      aria-roledescription="carousel"
+      aria-label={t.subscription.plansPreviewTitle}
+      data-testid="subscription-carousel"
+      data-paused={isPaused ? 'true' : 'false'}
+      data-reduced-motion={reducedMotion ? 'true' : 'false'}
+      onMouseEnter={() => {
+        hoverPausedRef.current = true;
+        syncPauseState();
+      }}
+      onMouseLeave={() => {
+        // Clears ONLY hover flag; never cancels an active manual cooldown timer
+        hoverPausedRef.current = false;
+        syncPauseState();
+      }}
+      onFocusCapture={() => {
+        focusPausedRef.current = true;
+        syncPauseState();
+      }}
+      onBlurCapture={(event) => {
+        // Clears ONLY focus flag; never cancels an active manual cooldown timer
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          focusPausedRef.current = false;
+          syncPauseState();
+        }
+      }}
+      onPointerDown={() => {
+        pointerDownRef.current = true;
+        holdManualPause();
+      }}
+      onPointerUp={() => {
+        pointerDownRef.current = false;
+        startCooldown();
+      }}
+      onPointerCancel={() => {
+        pointerDownRef.current = false;
+        startCooldown();
+      }}
+      onTouchStart={() => {
+        pointerDownRef.current = true;
+        holdManualPause();
+      }}
+      onTouchEnd={() => {
+        pointerDownRef.current = false;
+        startCooldown();
+      }}
+      className="space-y-2.5"
+    >
+      {/* Compact Controls Row: 44x44px touch-safe Dots + Prev/Next */}
+      <div className="flex items-center justify-between gap-1">
+        <div
+          role="tablist"
+          data-testid="carousel-pagination"
+          aria-label={t.subscription.plansPreviewTitle}
+          className="flex items-center gap-0"
+        >
+          {plans.map((plan, idx) => {
+            const isSelected = idx === activeIndex;
+            const planName = locale === 'fa' ? plan.name_fa : plan.name_en;
+            return (
+              <button
+                key={plan.code}
+                type="button"
+                role="tab"
+                aria-selected={isSelected}
+                aria-label={planName}
+                data-carousel-dot={idx}
+                onClick={() => handleJumpTo(idx)}
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl"
+              >
+                <span
+                  aria-hidden="true"
+                  className={`h-1.5 rounded-full transition-[width,background-color] duration-200 ${
+                    isSelected
+                      ? 'w-6 bg-gradient-to-r from-[#D4AF37] to-[#20B2AA]'
+                      : 'w-1.5 bg-[var(--edge-border-strong)]'
+                  }`}
+                />
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            data-testid="carousel-prev-btn"
+            aria-label={t.subscription.prevPlanLabel}
+            onClick={() =>
+              handleJumpTo(getNextCarouselIndex(activeIndex, plans.length, -1))
+            }
+            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl bg-[var(--edge-surface-1)] border border-[var(--edge-border-subtle)] text-[var(--edge-text-secondary)] hover:text-[#9a7411] dark:hover:text-[#F0D27A] hover:border-[var(--edge-border-gold)] transition-colors"
+          >
+            <ChevronLeft className="w-4 h-4 rtl:rotate-180" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            data-testid="carousel-next-btn"
+            aria-label={t.subscription.nextPlanLabel}
+            onClick={() =>
+              handleJumpTo(getNextCarouselIndex(activeIndex, plans.length, 1))
+            }
+            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl bg-[var(--edge-surface-1)] border border-[var(--edge-border-subtle)] text-[var(--edge-text-secondary)] hover:text-[#9a7411] dark:hover:text-[#F0D27A] hover:border-[var(--edge-border-gold)] transition-colors"
+          >
+            <ChevronRight className="w-4 h-4 rtl:rotate-180" aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+
+      {/* Horizontal Floating Snap Track */}
+      <div
+        ref={trackRef}
+        onScroll={handleTrackScroll}
+        className="flex gap-3 overflow-x-auto snap-x snap-mandatory edge-no-scrollbar py-2 px-[10%] sm:px-2"
+      >
+        {plans.map((plan, idx) => {
+          const isSelected = idx === activeIndex;
+          const isBestValue = plan.code === 'EDGE_12M';
+          const planName = locale === 'fa' ? plan.name_fa : plan.name_en;
+          const durationText =
+            locale === 'fa'
+              ? `${formatLocalizedNumber(plan.duration_days, locale)} روز`
+              : `${formatLocalizedNumber(plan.duration_days, locale)} days`;
+          const oneDeviceText =
+            locale === 'fa' ? '۱ دستگاه فعال' : '1 Active Device';
+          const ctaText = isRenewal
+            ? locale === 'fa'
+              ? 'مشاهده و تمدید'
+              : 'View & Renew'
+            : locale === 'fa'
+              ? 'انتخاب و جزئیات'
+              : 'Select & Details';
+
+          return (
+            <div
+              key={plan.code}
+              className={`snap-center shrink-0 w-[82%] max-w-[280px] sm:w-[272px] edge-carousel-ring ${
+                isSelected ? 'edge-carousel-ring-active scale-[1.01]' : 'opacity-90'
+              }`}
+            >
+              <article
+                role="button"
+                tabIndex={0}
+                aria-label={`${planName} — ${formatUsdcDisplay(plan.price_usd_display)} — ${oneDeviceText}${isBestValue ? ' — Best Value' : ''}`}
+                data-testid={`plan-card-${plan.code}`}
+                data-plan-card={plan.code}
+                data-active={isSelected ? 'true' : 'false'}
+                data-best-value={isBestValue ? 'true' : 'false'}
+                onClick={() => handleCardSelect(plan, idx)}
+                onKeyDown={(event) => handleCardKeyDown(event, plan, idx)}
+                className={`edge-carousel-surface ${
+                  isBestValue ? 'edge-carousel-surface-best' : ''
+                } h-full p-4 flex flex-col justify-between gap-3.5 cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#D4AF37]`}
+              >
+                {/* Essential Header: Plan Name + Duration + Best Value strictly on EDGE_12M */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 min-h-[18px]">
+                    <span className="text-[11px] font-medium text-[var(--edge-text-secondary)] tabular-nums">
+                      {durationText}
+                    </span>
+                    {isBestValue ? (
+                      <span
+                        dir="ltr"
+                        data-testid="best-value-label"
+                        className="inline-flex items-center gap-1 text-[10.5px] font-bold tracking-[0.06em] text-[#9a7411] dark:text-[#F0D27A]"
+                      >
+                        <Sparkles className="w-3 h-3" aria-hidden="true" />
+                        <span>Best Value</span>
+                      </span>
+                    ) : null}
+                  </div>
+
+                  <h3 className="text-base font-semibold text-[var(--edge-text-primary)] truncate">
+                    {planName}
+                  </h3>
+                </div>
+
+                {/* Essential Price & One-Device Policy */}
+                <div className="flex items-end justify-between gap-2 pt-2.5 border-t border-[var(--edge-border-subtle)]">
+                  <div dir="ltr" className="min-w-0">
+                    <div className="text-2xl font-bold font-mono tabular-nums text-[#9a7411] dark:text-[#F0D27A] leading-none">
+                      {formatUsdcDisplay(plan.price_usd_display)}
+                    </div>
+                  </div>
+                  <div className="inline-flex items-center gap-1 text-[11px] font-medium text-[#0b6f6a] dark:text-[#55D6C8] shrink-0">
+                    <Smartphone className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>{oneDeviceText}</span>
+                  </div>
+                </div>
+
+                {/* Visual CTA indicator inside keyboard-accessible article (avoids nested interactive buttons) */}
+                <span
+                  data-testid={`select-plan-${plan.code}`}
+                  aria-hidden="true"
+                  className={`w-full min-h-[44px] rounded-xl text-xs font-semibold flex items-center justify-center transition-[background-color,border-color,color,filter] duration-150 ${
+                    isSelected || isBestValue
+                      ? 'bg-[#D4AF37] text-[#03060B]'
+                      : 'bg-[var(--edge-surface-elevated)] text-[var(--edge-text-primary)] border border-[var(--edge-border-strong)]'
+                  }`}
+                >
+                  {ctaText}
+                </span>
+              </article>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+export interface SubscriptionCarouselViewProps {
+  locale: AppLocale;
+  session: AuthSessionResponse | null;
+  config: PublicConfigResponse | null;
+  plans: PlanRecord[];
+  orders: OrderRecord[];
+  summary: DerivedAccountSummary;
+  onRefreshData: () => Promise<void>;
+  onPushRoute: (route: SecondaryRoute) => void;
+}
+
+/**
+ * Standalone SubscriptionCarouselView preserved for backward compatibility
+ * with any secondary consumers/tests; powered by the exact same Phase BOT 1.3.B
+ * TxHashLookupBar, SubscriptionPlanCarousel, PlanDetailView, and PaymentPageView.
+ */
 export function SubscriptionCarouselView({
   locale,
   session,
@@ -62,83 +574,53 @@ export function SubscriptionCarouselView({
   onPushRoute,
 }: SubscriptionCarouselViewProps) {
   const t = getShellDictionary(locale);
-  const trackRef = useRef<HTMLDivElement | null>(null);
-  const [activeIndex, setActiveIndex] = useState<number>(() => {
-    const recIdx = plans.findIndex((p) => p.code === 'EDGE_6M');
-    return recIdx >= 0 ? recIdx : 0;
-  });
-  const [isPaused, setIsPaused] = useState(false);
+  const submittingTxRef = useRef(false);
+  const creatingOrderRef = useRef(false);
 
-  // Checkout sheet & order submission states
-  const [checkoutOpen, setCheckoutOpen] = useState(false);
-  const [selectedPlan, setSelectedPlan] = useState<PlanRecord | null>(null);
+  const [detailPlan, setDetailPlan] = useState<PlanRecord | null>(null);
+  const [checkoutPlan, setCheckoutPlan] = useState<PlanRecord | null>(null);
   const [senderWallet, setSenderWallet] = useState('');
   const [creatingOrder, setCreatingOrder] = useState(false);
   const [activeOrder, setActiveOrder] = useState<OrderRecord | null>(null);
   const [txHash, setTxHash] = useState('');
   const [submittingTx, setSubmittingTx] = useState(false);
   const [checkoutFeedback, setCheckoutFeedback] = useState<{
-    kind: 'ok' | 'err';
+    kind: CheckoutFeedbackKind;
     text: string;
   } | null>(null);
   const [copiedField, setCopiedField] = useState<string | null>(null);
 
-  const reducedMotion = useMemo(() => prefersReducedMotion(), []);
+  const isRenewal = summary.state === 'active' || summary.state === 'expired';
 
-  // Auto-advance every 5 seconds unless paused or reduced-motion requested
-  useEffect(() => {
-    if (plans.length <= 1 || isPaused || reducedMotion || checkoutOpen) return;
-    const timer = setInterval(() => {
-      setActiveIndex((prev) => getNextCarouselIndex(prev, plans.length, 1));
-    }, SUBSCRIPTION_CAROUSEL_INTERVAL_MS);
-    return () => clearInterval(timer);
-  }, [plans.length, isPaused, reducedMotion, checkoutOpen]);
-
-  // Keep scroll track aligned with activeIndex when changed programmatically
-  useEffect(() => {
-    const track = trackRef.current;
-    if (!track || typeof track.children !== 'object') return;
-    const card = track.children[activeIndex] as HTMLElement | undefined;
-    if (card && typeof card.scrollIntoView === 'function') {
-      try {
-        card.scrollIntoView({
-          behavior: reducedMotion ? 'auto' : 'smooth',
-          block: 'nearest',
-          inline: 'center',
-        });
-      } catch {
-        // Ignore jsdom / unsupported scrollIntoView options
-      }
-    }
-  }, [activeIndex, reducedMotion]);
-
-  const handleSelectPlan = (index: number) => {
-    setActiveIndex(index);
-    triggerHaptic('selection');
+  const handleOpenDetail = (plan: PlanRecord) => {
+    setDetailPlan(plan);
+    setCheckoutPlan(null);
   };
 
-  const handleOpenCheckout = (plan: PlanRecord) => {
-    setSelectedPlan(plan);
+  const handleContinueToPayment = (plan: PlanRecord) => {
+    setDetailPlan(null);
+    setCheckoutPlan(plan);
     setCheckoutFeedback(null);
+    setTxHash('');
     const matchingOpenOrder =
       orders.find(
         (o) =>
           o.plan_code === plan.code &&
-          (o.status === 'pending_payment' || o.status === 'tx_submitted')
+          (o.status === 'pending_payment' ||
+            o.status === 'tx_submitted' ||
+            o.status === 'verifying')
       ) ?? null;
     setActiveOrder(matchingOpenOrder);
-    setCheckoutOpen(true);
     triggerHaptic('light');
   };
 
-  const handleCreateOrder = async () => {
-    if (!selectedPlan) return;
+  const handleCreateOrder = async (selectedPlan: PlanRecord) => {
+    if (creatingOrderRef.current) return;
     setCheckoutFeedback(null);
     if (!session?.authenticated) {
       setCheckoutFeedback({ kind: 'err', text: t.subscription.authRequiredCheckout });
       return;
     }
-
     const trimmedWallet = senderWallet.trim();
     if (config?.paymentMode === 'LIVE' && !trimmedWallet) {
       setCheckoutFeedback({ kind: 'err', text: t.subscription.senderWalletError });
@@ -148,7 +630,7 @@ export function SubscriptionCarouselView({
       setCheckoutFeedback({ kind: 'err', text: t.subscription.senderWalletError });
       return;
     }
-
+    creatingOrderRef.current = true;
     setCreatingOrder(true);
     try {
       const orderType = summary.state === 'active' ? 'renew' : 'new';
@@ -165,14 +647,22 @@ export function SubscriptionCarouselView({
       setCheckoutFeedback({ kind: 'err', text: (err as Error).message });
       triggerHaptic('error');
     } finally {
+      creatingOrderRef.current = false;
       setCreatingOrder(false);
     }
   };
 
-  const handleSubmitTx = async (event: React.FormEvent) => {
+  const handleSubmitTx = async (event: FormEvent) => {
     event.preventDefault();
-    if (!activeOrder || !txHash.trim()) return;
+    if (submittingTxRef.current || !activeOrder || !txHash.trim()) return;
+    const destination = resolveOrderPaymentDestination(activeOrder);
+    const expiry = evaluateOrderExpiry(activeOrder, Date.now());
+    if (destination.status !== 'verified' || expiry.isExpired || expiry.isInvalidExpiry) {
+      return;
+    }
+
     setCheckoutFeedback(null);
+    submittingTxRef.current = true;
     setSubmittingTx(true);
     try {
       const res = await apiClient.submitTx(activeOrder.order_code, txHash.trim());
@@ -180,16 +670,17 @@ export function SubscriptionCarouselView({
       setTxHash('');
       await onRefreshData();
       setCheckoutFeedback({
-        kind: 'ok',
+        kind: res.dryRunBlocked ? 'info' : 'ok',
         text: res.dryRunBlocked
           ? t.subscription.txSuccessDryRun
           : t.subscription.txSuccessLive,
       });
-      triggerHaptic('success');
+      triggerHaptic(res.dryRunBlocked ? 'selection' : 'success');
     } catch (err) {
       setCheckoutFeedback({ kind: 'err', text: (err as Error).message });
       triggerHaptic('error');
     } finally {
+      submittingTxRef.current = false;
       setSubmittingTx(false);
     }
   };
@@ -204,16 +695,8 @@ export function SubscriptionCarouselView({
     }
   };
 
-  const exactPayable = activeOrder
-    ? (
-        (activeOrder.payable_amount_usdc_micro ?? activeOrder.expected_amount_usdc_micro) /
-        1_000_000
-      ).toFixed(6)
-    : null;
-
   return (
-    <div className="space-y-5">
-      {/* Header & Truthful Current Subscription Banner */}
+    <div className="space-y-4">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="space-y-1">
           <h2 className="text-lg font-semibold text-[var(--edge-text-primary)]">
@@ -242,7 +725,9 @@ export function SubscriptionCarouselView({
                 ? summary.activePlan.name_fa
                 : summary.activePlan.name_en
               : t.home.proBadge}
-            {summary.expiresAt ? ` · ${t.home.expiresLabel}: ${formatLocalizedDate(summary.expiresAt, locale)}` : ''}
+            {summary.expiresAt
+              ? ` · ${t.home.expiresLabel}: ${formatLocalizedDate(summary.expiresAt, locale)}`
+              : ''}
           </p>
         </SurfaceCard>
       ) : summary.state === 'pending_payment' && summary.pendingOrder ? (
@@ -279,404 +764,77 @@ export function SubscriptionCarouselView({
         </SurfaceCard>
       )}
 
-      {/* Graphical Horizontal Plan Carousel */}
-      <section
-        aria-roledescription="carousel"
-        aria-label={t.subscription.plansPreviewTitle}
-        data-testid="subscription-carousel"
-        data-paused={isPaused ? 'true' : 'false'}
-        onMouseEnter={() => setIsPaused(true)}
-        onMouseLeave={() => setIsPaused(false)}
-        onFocusCapture={() => setIsPaused(true)}
-        onBlurCapture={() => setIsPaused(false)}
-        onPointerDown={() => setIsPaused(true)}
-        onTouchStart={() => setIsPaused(true)}
-        className="space-y-3"
-      >
-        <div className="flex items-center justify-between gap-2 px-0.5">
-          <div className="space-y-0.5">
-            <h3 className="text-sm font-semibold text-[var(--edge-text-primary)]">
-              {t.subscription.plansPreviewTitle}
-            </h3>
-            <p className="text-xs text-[var(--edge-text-secondary)]">
-              {t.subscription.carouselHint}
-            </p>
-          </div>
+      <TxHashLookupBar locale={locale} paymentMode={config?.paymentMode} />
 
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              data-testid="carousel-prev-btn"
-              aria-label={t.subscription.prevPlanLabel}
-              onClick={() =>
-                handleSelectPlan(getNextCarouselIndex(activeIndex, plans.length, -1))
-              }
-              className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl bg-[var(--edge-surface-1)] border border-[var(--edge-border-strong)] text-[var(--edge-text-primary)] hover:border-[var(--edge-border-gold)] transition-colors"
-            >
-              <ChevronLeft className="w-4 h-4 rtl:rotate-180" aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              data-testid="carousel-next-btn"
-              aria-label={t.subscription.nextPlanLabel}
-              onClick={() =>
-                handleSelectPlan(getNextCarouselIndex(activeIndex, plans.length, 1))
-              }
-              className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl bg-[var(--edge-surface-1)] border border-[var(--edge-border-strong)] text-[var(--edge-text-primary)] hover:border-[var(--edge-border-gold)] transition-colors"
-            >
-              <ChevronRight className="w-4 h-4 rtl:rotate-180" aria-hidden="true" />
-            </button>
-          </div>
-        </div>
+      <SubscriptionPlanCarousel
+        locale={locale}
+        plans={plans}
+        isRenewal={isRenewal}
+        pauseAutoAdvance={detailPlan !== null || checkoutPlan !== null}
+        onSelectPlan={handleOpenDetail}
+      />
 
-        {/* Carousel Slide Indicators (positioned above track for immediate visibility) */}
-        <div
-          role="tablist"
-          data-testid="carousel-pagination"
-          aria-label={t.subscription.plansPreviewTitle}
-          className="flex items-center justify-center gap-1.5 py-0.5"
-        >
-          {plans.map((plan, idx) => {
-            const isSelected = idx === activeIndex;
-            const planName = locale === 'fa' ? plan.name_fa : plan.name_en;
-            return (
-              <button
-                key={plan.code}
-                type="button"
-                role="tab"
-                aria-selected={isSelected}
-                aria-label={planName}
-                data-carousel-dot={idx}
-                onClick={() => handleSelectPlan(idx)}
-                className="min-w-[28px] min-h-[28px] flex items-center justify-center"
-              >
-                <span
-                  aria-hidden="true"
-                  className={`h-1.5 rounded-full transition-all duration-200 ${
-                    isSelected
-                      ? 'w-7 bg-[var(--edge-gold-solid)]'
-                      : 'w-2 bg-[var(--edge-border-strong)]'
-                  }`}
-                />
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Horizontal Snap Track */}
-        <div
-          ref={trackRef}
-          className="flex gap-3.5 overflow-x-auto snap-x snap-mandatory edge-no-scrollbar py-1 px-0.5"
-        >
-          {plans.map((plan, idx) => {
-            const spec = FIXED_PLANS.find((f) => f.code === plan.code);
-            const isSelected = idx === activeIndex;
-            const isRecommended = plan.code === 'EDGE_6M';
-            const isBestValue = plan.code === 'EDGE_12M';
-            const planName = locale === 'fa' ? plan.name_fa : plan.name_en;
-            const deviceLabel =
-              plan.max_devices === 1
-                ? t.subscription.deviceSingular
-                : t.subscription.devicePlural;
-            const badgeText = isRecommended
-              ? t.subscription.recommendedBadge
-              : isBestValue
-                ? t.subscription.bestValueBadge
-                : plan.code === 'EDGE_3M'
-                  ? t.subscription.popularBadge
-                  : t.subscription.starterBadge;
-
-            return (
-              <article
-                key={plan.code}
-                data-plan-card={plan.code}
-                data-active={isSelected ? 'true' : 'false'}
-                className={`snap-center shrink-0 w-[86%] sm:w-[320px] rounded-2xl p-5 border flex flex-col justify-between gap-4 transition-[border-color,transform] duration-200 ${
-                  isRecommended || isBestValue
-                    ? 'edge-plan-card-gradient-gold'
-                    : 'edge-plan-card-gradient-turquoise'
-                } ${
-                  isSelected
-                    ? 'border-[var(--edge-gold-solid)]'
-                    : 'border-[var(--edge-border-subtle)] opacity-90'
-                }`}
-              >
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--edge-gold)]">
-                      {isRecommended || isBestValue ? (
-                        <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
-                      ) : (
-                        <Zap className="w-3.5 h-3.5 text-[var(--edge-turquoise)]" aria-hidden="true" />
-                      )}
-                      <span>{badgeText}</span>
-                    </span>
-
-                    {spec && spec.savingsPercent > 0 ? (
-                      <span className="text-xs font-medium text-[var(--edge-turquoise)] tabular-nums">
-                        {t.subscription.savePrefix}{' '}
-                        {formatLocalizedNumber(spec.savingsPercent, locale)}%
-                      </span>
-                    ) : null}
-                  </div>
-
-                  <div>
-                    <h4 className="text-lg font-semibold text-[var(--edge-text-primary)]">
-                      {planName}
-                    </h4>
-                    <div className="mt-2 flex items-baseline gap-1.5" dir="ltr">
-                      <span className="text-3xl font-bold font-mono tabular-nums text-[var(--edge-gold)]">
-                        {formatUsdcDisplay(plan.price_usd_display)}
-                      </span>
-                    </div>
-                  </div>
-
-                  <ul className="space-y-2 pt-3 border-t border-[var(--edge-border-subtle)] text-xs text-[var(--edge-text-secondary)]">
-                    <li className="flex items-center gap-2">
-                      <Check className="w-3.5 h-3.5 text-[var(--edge-turquoise)] shrink-0" aria-hidden="true" />
-                      <span className="tabular-nums">
-                        {formatLocalizedNumber(plan.duration_days, locale)}{' '}
-                        {locale === 'fa' ? 'روز اعتبار کامل' : 'days full access'}
-                      </span>
-                    </li>
-                    <li className="flex items-center gap-2">
-                      <Check className="w-3.5 h-3.5 text-[var(--edge-turquoise)] shrink-0" aria-hidden="true" />
-                      <span className="tabular-nums">
-                        {formatLocalizedNumber(plan.max_devices, locale)} {deviceLabel}
-                      </span>
-                    </li>
-                    <li className="flex items-center gap-2">
-                      <ShieldCheck className="w-3.5 h-3.5 text-[var(--edge-gold)] shrink-0" aria-hidden="true" />
-                      <span>{t.subscription.featureRsa}</span>
-                    </li>
-                    <li className="flex items-center gap-2">
-                      <CreditCard className="w-3.5 h-3.5 text-[var(--edge-turquoise)] shrink-0" aria-hidden="true" />
-                      <span>{t.subscription.featurePolygon}</span>
-                    </li>
-                  </ul>
-                </div>
-
-                <ActionButton
-                  variant={isSelected || isRecommended ? 'primary' : 'secondary'}
-                  fullWidth
-                  onClick={() => handleOpenCheckout(plan)}
-                >
-                  {summary.state === 'active' || summary.state === 'expired'
-                    ? t.subscription.renewCta
-                    : t.subscription.purchaseCta}
-                </ActionButton>
-              </article>
-            );
-          })}
-        </div>
-      </section>
-
-      <p className="text-xs text-center text-[var(--edge-text-muted)]">
-        {t.subscription.plansPreviewHint}
-      </p>
-
-      {/* Checkout & TxID Submission Sheet */}
       <BottomSheet
-        open={checkoutOpen}
-        onClose={() => setCheckoutOpen(false)}
+        open={detailPlan !== null}
+        onClose={() => setDetailPlan(null)}
         title={
-          selectedPlan
+          detailPlan
+            ? locale === 'fa'
+              ? `جزئیات ${detailPlan.name_fa}`
+              : `${detailPlan.name_en} Details`
+            : ''
+        }
+        closeLabel={t.common.close}
+        dataTestId="modal-plan-detail"
+      >
+        {detailPlan ? (
+          <PlanDetailView
+            locale={locale}
+            plan={detailPlan}
+            isRenewal={isRenewal}
+            onContinueToPayment={handleContinueToPayment}
+            onBack={() => setDetailPlan(null)}
+          />
+        ) : null}
+      </BottomSheet>
+
+      <BottomSheet
+        open={checkoutPlan !== null}
+        onClose={() => setCheckoutPlan(null)}
+        title={
+          checkoutPlan
             ? `${t.subscription.checkoutTitle} · ${
-                locale === 'fa' ? selectedPlan.name_fa : selectedPlan.name_en
+                locale === 'fa' ? checkoutPlan.name_fa : checkoutPlan.name_en
               }`
             : t.subscription.checkoutTitle
         }
         closeLabel={t.common.close}
+        dataTestId="modal-checkout"
       >
-        {selectedPlan ? (
-          <div className="space-y-4">
-            {!activeOrder ? (
-              <>
-                <div className="rounded-xl bg-[var(--edge-surface-2)] border border-[var(--edge-border-subtle)] p-3.5 flex items-center justify-between gap-3">
-                  <div>
-                    <div className="text-sm font-semibold text-[var(--edge-text-primary)]">
-                      {locale === 'fa' ? selectedPlan.name_fa : selectedPlan.name_en}
-                    </div>
-                    <div className="text-xs text-[var(--edge-text-secondary)] tabular-nums">
-                      {formatLocalizedNumber(selectedPlan.duration_days, locale)}{' '}
-                      {locale === 'fa' ? 'روز' : 'days'} ·{' '}
-                      {formatLocalizedNumber(selectedPlan.max_devices, locale)}{' '}
-                      {selectedPlan.max_devices === 1
-                        ? t.subscription.deviceSingular
-                        : t.subscription.devicePlural}
-                    </div>
-                  </div>
-                  <div dir="ltr" className="text-base font-bold font-mono text-[var(--edge-gold)]">
-                    ${selectedPlan.price_usd_display}
-                  </div>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="checkoutSenderWallet"
-                    className="block text-xs font-medium text-[var(--edge-text-primary)]"
-                  >
-                    {t.subscription.senderWalletLabel}
-                  </label>
-                  <input
-                    id="checkoutSenderWallet"
-                    type="text"
-                    dir="ltr"
-                    value={senderWallet}
-                    onChange={(e) => setSenderWallet(e.target.value)}
-                    placeholder={t.subscription.senderWalletPlaceholder}
-                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-[var(--edge-bg-canvas)] border border-[var(--edge-border-strong)] focus:border-[var(--edge-gold-solid)] focus:outline-none text-xs font-mono text-[var(--edge-text-primary)]"
-                  />
-                  <p className="text-xs text-[var(--edge-text-secondary)]">
-                    {config?.paymentMode === 'LIVE'
-                      ? t.subscription.walletHintRequired
-                      : t.subscription.walletHintOptional}
-                  </p>
-                </div>
-
-                {checkoutFeedback ? (
-                  <p
-                    role="alert"
-                    className={`text-xs leading-relaxed ${
-                      checkoutFeedback.kind === 'ok'
-                        ? 'text-[var(--edge-turquoise)]'
-                        : 'text-[var(--edge-danger-text)]'
-                    }`}
-                  >
-                    {checkoutFeedback.text}
-                  </p>
-                ) : null}
-
-                <ActionButton
-                  variant="primary"
-                  fullWidth
-                  loading={creatingOrder}
-                  onClick={() => void handleCreateOrder()}
-                >
-                  {summary.state === 'active'
-                    ? t.subscription.renewCta
-                    : t.subscription.purchaseCta}
-                </ActionButton>
-              </>
-            ) : (
-              <form onSubmit={handleSubmitTx} className="space-y-4">
-                <div className="rounded-xl bg-[var(--edge-surface-2)] border border-[var(--edge-border-gold)] p-3.5 space-y-2.5 text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[var(--edge-text-secondary)]">Order</span>
-                    <code dir="ltr" className="font-mono font-semibold text-[var(--edge-text-primary)]">
-                      {activeOrder.order_code}
-                    </code>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[var(--edge-text-secondary)]">
-                      {t.subscription.exactPayableLabel}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => exactPayable && void copyText('amount', exactPayable)}
-                      className="inline-flex items-center gap-1.5 font-mono font-bold text-[var(--edge-gold)]"
-                      dir="ltr"
-                    >
-                      <span>{exactPayable} USDC</span>
-                      {copiedField === 'amount' ? (
-                        <Check className="w-3.5 h-3.5 text-[var(--edge-turquoise)]" />
-                      ) : (
-                        <Copy className="w-3.5 h-3.5" />
-                      )}
-                    </button>
-                  </div>
-                </div>
-
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-[var(--edge-text-secondary)]">
-                      {t.subscription.destinationWalletLabel}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => void copyText('wallet', activeOrder.destination_wallet)}
-                      className="text-[var(--edge-gold)] hover:underline"
-                    >
-                      {copiedField === 'wallet' ? t.common.copied : t.common.copy}
-                    </button>
-                  </div>
-                  <code
-                    dir="ltr"
-                    className="block p-2.5 rounded-xl bg-[var(--edge-bg-canvas)] border border-[var(--edge-border-subtle)] font-mono text-[11px] break-all text-[var(--edge-text-primary)]"
-                  >
-                    {activeOrder.destination_wallet}
-                  </code>
-                </div>
-
-                {config?.network.usdcContractAddress ? (
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="text-[var(--edge-text-secondary)]">
-                        {t.subscription.usdcContractLabel}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void copyText('contract', config.network.usdcContractAddress)
-                        }
-                        className="text-[var(--edge-turquoise)] hover:underline"
-                      >
-                        {copiedField === 'contract' ? t.common.copied : t.common.copy}
-                      </button>
-                    </div>
-                    <code
-                      dir="ltr"
-                      className="block p-2.5 rounded-xl bg-[var(--edge-bg-canvas)] border border-[var(--edge-border-subtle)] font-mono text-[11px] break-all text-[var(--edge-text-secondary)]"
-                    >
-                      {config.network.usdcContractAddress}
-                    </code>
-                  </div>
-                ) : null}
-
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="checkoutTxHash"
-                    className="block text-xs font-medium text-[var(--edge-text-primary)]"
-                  >
-                    {t.subscription.txHashLabel}
-                  </label>
-                  <input
-                    id="checkoutTxHash"
-                    type="text"
-                    dir="ltr"
-                    required
-                    value={txHash}
-                    onChange={(e) => setTxHash(e.target.value)}
-                    placeholder={t.subscription.txHashPlaceholder}
-                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-[var(--edge-bg-canvas)] border border-[var(--edge-border-strong)] focus:border-[var(--edge-gold-solid)] focus:outline-none text-xs font-mono text-[var(--edge-text-primary)]"
-                  />
-                </div>
-
-                {checkoutFeedback ? (
-                  <p
-                    role="status"
-                    className={`text-xs leading-relaxed ${
-                      checkoutFeedback.kind === 'ok'
-                        ? 'text-[var(--edge-turquoise)]'
-                        : 'text-[var(--edge-danger-text)]'
-                    }`}
-                  >
-                    {checkoutFeedback.text}
-                  </p>
-                ) : null}
-
-                <ActionButton
-                  type="submit"
-                  variant="primary"
-                  fullWidth
-                  loading={submittingTx}
-                  disabled={!txHash.trim()}
-                >
-                  {submittingTx ? t.subscription.txSubmitting : t.subscription.submitTxCta}
-                </ActionButton>
-              </form>
-            )}
-          </div>
+        {checkoutPlan ? (
+          <PaymentPageView
+            locale={locale}
+            plan={checkoutPlan}
+            config={config}
+            activeOrder={activeOrder}
+            senderWallet={senderWallet}
+            onSenderWalletChange={setSenderWallet}
+            creatingOrder={creatingOrder}
+            onCreateOrder={handleCreateOrder}
+            txHash={txHash}
+            onTxHashChange={setTxHash}
+            submittingTx={submittingTx}
+            onSubmitTx={handleSubmitTx}
+            checkoutFeedback={checkoutFeedback}
+            copiedField={copiedField}
+            onCopy={copyText}
+            isRenewal={isRenewal}
+            onBackToDetail={() => {
+              const target = checkoutPlan;
+              setCheckoutPlan(null);
+              setDetailPlan(target);
+            }}
+          />
         ) : null}
       </BottomSheet>
     </div>

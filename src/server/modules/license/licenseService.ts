@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { PRODUCT_NAME } from '../../../shared/constants';
+import { PRODUCT_NAME, UNIVERSAL_MAX_DEVICES } from '../../../shared/constants';
 import type {
   DeviceRecord,
   DeviceStatus,
@@ -106,6 +106,15 @@ export class LicenseService {
       throw new LicenseError('RSA_KEY_MISSING', 'RSA private key is not configured.', 500);
     }
 
+    if (params.maxDevices !== UNIVERSAL_MAX_DEVICES) {
+      throw new LicenseError(
+        'MAX_DEVICES_POLICY_VIOLATION',
+        `All plans are strictly limited to ${UNIVERSAL_MAX_DEVICES} active device.`,
+        400
+      );
+    }
+    const effectiveMaxDevices = UNIVERSAL_MAX_DEVICES;
+
     const mustVerifyPayment = params.requireConfirmedPayment ?? params.orderId != null;
 
     return runImmediateTransaction(this.db, () => {
@@ -167,7 +176,7 @@ export class LicenseService {
         product: PRODUCT_NAME,
         telegramId: params.telegramId,
         planCode: params.planCode,
-        maxDevices: params.maxDevices,
+        maxDevices: effectiveMaxDevices,
         issuedAt: nowIso,
         expiresAt: expiresAt.toISOString(),
         keyId: this.options.rsaKeyId,
@@ -201,7 +210,7 @@ export class LicenseService {
           this.options.rsaKeyId,
           canonicalJson,
           signatureBase64,
-          params.maxDevices,
+          effectiveMaxDevices,
           nowIso,
           expiresAt.toISOString(),
           nowIso
@@ -217,7 +226,7 @@ export class LicenseService {
         actorType: 'system',
         actorId: params.actorId,
         reason: params.orderId ? `Issued from confirmed order #${params.orderId}` : 'Issued',
-        metadata: { subscriptionId, planCode: params.planCode, maxDevices: params.maxDevices },
+        metadata: { subscriptionId, planCode: params.planCode, maxDevices: effectiveMaxDevices },
       });
 
       this.audit.record({
@@ -226,7 +235,7 @@ export class LicenseService {
         action: 'LICENSE_ISSUED',
         entityType: 'license',
         entityId: licenseKey,
-        metadata: { subscriptionId, planCode: params.planCode, maxDevices: params.maxDevices },
+        metadata: { subscriptionId, planCode: params.planCode, maxDevices: effectiveMaxDevices },
       });
 
       return {
@@ -264,6 +273,14 @@ export class LicenseService {
 
     if (!this.options.rsaPrivateKeyPem) {
       throw new LicenseError('RSA_KEY_MISSING', 'RSA private key is not configured.', 500);
+    }
+
+    if (params.maxDevices !== UNIVERSAL_MAX_DEVICES) {
+      throw new LicenseError(
+        'MAX_DEVICES_POLICY_VIOLATION',
+        `All plans are strictly limited to ${UNIVERSAL_MAX_DEVICES} active device.`,
+        400
+      );
     }
 
     const mustVerifyPayment = params.requireConfirmedPayment ?? params.confirmedOrderId != null;
@@ -314,7 +331,7 @@ export class LicenseService {
       const baseTime = Math.max(now.getTime(), new Date(sub.expires_at).getTime());
       const newExpiresAt = new Date(baseTime + params.durationDays * 86400 * 1000).toISOString();
       const nowIso = now.toISOString();
-      const effectiveMaxDevices = Math.max(lic.max_devices, params.maxDevices);
+      const effectiveMaxDevices = UNIVERSAL_MAX_DEVICES;
 
       const payload: LicenseSignaturePayload = {
         licenseKey: lic.license_key,
@@ -369,6 +386,8 @@ export class LicenseService {
           previousExpiresAt: sub.expires_at,
           newExpiresAt,
           confirmedOrderId: params.confirmedOrderId ?? null,
+          previousMaxDevices: lic.max_devices,
+          maxDevices: effectiveMaxDevices,
         },
       });
 
@@ -378,7 +397,13 @@ export class LicenseService {
         action: 'LICENSE_RENEWED',
         entityType: 'license',
         entityId: lic.license_key,
-        metadata: { subscriptionId: sub.id, planCode: params.planCode, newExpiresAt },
+        metadata: {
+          subscriptionId: sub.id,
+          planCode: params.planCode,
+          newExpiresAt,
+          previousMaxDevices: lic.max_devices,
+          maxDevices: effectiveMaxDevices,
+        },
       });
 
       return {
@@ -473,7 +498,10 @@ export class LicenseService {
   }
 
   /**
-   * Unbinds (revokes/removes) a device from a license so the user or admin can free a device slot.
+   * Support-only soft-revocation of an active bound device.
+   * - Self-service (`actorType === 'user'`) is unconditionally blocked.
+   * - Admin/support MUST supply a valid `ticketCode` and `reason`.
+   * - Preserves database history: NEVER executes `DELETE FROM devices`.
    */
   unbindDevice(params: {
     licenseKey: string;
@@ -481,17 +509,57 @@ export class LicenseService {
     actorType: 'user' | 'admin';
     actorId: string;
     requesterUserId?: number;
+    ticketCode?: string;
     reason?: string;
-  }): { unbound: boolean; licenseKey: string; deviceFingerprint: string } {
+  }): {
+    unbound: boolean;
+    softRevoked: boolean;
+    status: DeviceStatus;
+    ticketCode: string;
+    licenseKey: string;
+    deviceFingerprint: string;
+  } {
+    if (params.actorType === 'user') {
+      this.audit.record({
+        actorType: 'user',
+        actorId: params.actorId,
+        action: 'SELF_SERVICE_UNBIND_BLOCKED',
+        entityType: 'device',
+        entityId: params.deviceFingerprint,
+        severity: 'warning',
+        metadata: { licenseKey: params.licenseKey },
+      });
+      throw new LicenseError(
+        'SELF_SERVICE_UNBIND_DISABLED',
+        'Self-service device unbinding is disabled. Please submit a support ticket for device replacement.',
+        403
+      );
+    }
+
+    const normalizedTicketCode = (params.ticketCode ?? '').trim();
+    if (normalizedTicketCode.length < 4 || normalizedTicketCode.length > 64) {
+      throw new LicenseError(
+        'SUPPORT_TICKET_REQUIRED',
+        'A valid support ticket code (4-64 characters) is required for device replacement.',
+        400
+      );
+    }
+
+    const normalizedReason = (params.reason ?? '').trim();
+    if (normalizedReason.length < 5 || normalizedReason.length > 300) {
+      throw new LicenseError(
+        'UNBIND_REASON_REQUIRED',
+        'A clear replacement reason (5-300 characters) is required for device revocation.',
+        400
+      );
+    }
+
     return runImmediateTransaction(this.db, () => {
       const license = this.db
         .prepare('SELECT * FROM licenses WHERE license_key = ?')
         .get(params.licenseKey) as LicenseRecord | undefined;
       if (!license) {
         throw new LicenseError('LICENSE_NOT_FOUND', 'License key does not exist.', 404);
-      }
-      if (params.actorType === 'user' && license.user_id !== params.requesterUserId) {
-        throw new LicenseError('FORBIDDEN_LICENSE_ACCESS', 'License does not belong to you.', 403);
       }
 
       const device = this.db
@@ -501,30 +569,57 @@ export class LicenseService {
         throw new LicenseError('DEVICE_NOT_FOUND', 'Bound device not found for this license.', 404);
       }
 
-      this.db.prepare('DELETE FROM devices WHERE id = ?').run(device.id);
+      if (device.status !== 'active') {
+        throw new LicenseError(
+          'DEVICE_NOT_ACTIVE',
+          `Only an active bound device can be soft-revoked (current status: ${device.status}).`,
+          409
+        );
+      }
+
+      this.db
+        .prepare(`UPDATE devices SET status = 'revoked' WHERE id = ?`)
+        .run(device.id);
 
       this.recordHistory({
         licenseId: license.id,
-        action: 'DEVICE_UNBOUND',
-        previousStatus: license.status,
-        newStatus: license.status,
+        action: 'DEVICE_SOFT_REVOKED',
+        previousStatus: device.status,
+        newStatus: 'revoked',
         actorType: params.actorType,
         actorId: params.actorId,
-        reason: params.reason ?? 'Device unbound',
-        metadata: { deviceFingerprint: params.deviceFingerprint, deviceModel: device.device_model },
+        reason: normalizedReason,
+        metadata: {
+          ticketCode: normalizedTicketCode,
+          licenseKey: license.license_key,
+          deviceFingerprint: params.deviceFingerprint,
+          deviceModel: device.device_model,
+        },
       });
 
       this.audit.record({
         actorType: params.actorType,
         actorId: params.actorId,
-        action: 'LICENSE_DEVICE_UNBOUND',
+        action: 'LICENSE_DEVICE_SOFT_REVOKED',
         entityType: 'device',
         entityId: params.deviceFingerprint,
-        metadata: { licenseKey: license.license_key },
+        severity: 'warning',
+        metadata: {
+          licenseKey: license.license_key,
+          deviceFingerprint: params.deviceFingerprint,
+          deviceModel: device.device_model,
+          previousStatus: device.status,
+          newStatus: 'revoked',
+          ticketCode: normalizedTicketCode,
+          reason: normalizedReason,
+        },
       });
 
       return {
         unbound: true,
+        softRevoked: true,
+        status: 'revoked',
+        ticketCode: normalizedTicketCode,
         licenseKey: license.license_key,
         deviceFingerprint: params.deviceFingerprint,
       };
@@ -714,6 +809,27 @@ export class LicenseService {
       };
     }
 
+    if (license.max_devices !== UNIVERSAL_MAX_DEVICES) {
+      this.audit.record({
+        actorType: 'gateway',
+        actorId: params.deviceFingerprint,
+        action: 'ANDROID_VALIDATE_POLICY_VIOLATION',
+        entityType: 'license',
+        entityId: license.license_key,
+        severity: 'critical',
+        metadata: { maxDevices: license.max_devices, required: UNIVERSAL_MAX_DEVICES },
+        ipAddress: params.ipAddress,
+      });
+      return {
+        valid: false,
+        reason: 'ONE_DEVICE_POLICY_VIOLATION',
+        licenseStatus: license.status,
+        expiresAt: license.expires_at,
+        signatureValid: false,
+        nextCheckHours: 24,
+      };
+    }
+
     // 4. Mandatory RSA-2048 cryptographic verification
     const signatureValid = verifyLicenseSignature(
       license.payload_json,
@@ -735,6 +851,35 @@ export class LicenseService {
         reason: 'RSA_SIGNATURE_INVALID',
         licenseStatus: license.status,
         signatureValid: false,
+        nextCheckHours: 24,
+      };
+    }
+
+    // 4b. Verify signed payload itself enforces universal one-device policy
+    let signedMaxDevices: unknown;
+    try {
+      const parsedPayload = JSON.parse(license.payload_json) as { maxDevices?: unknown };
+      signedMaxDevices = parsedPayload?.maxDevices;
+    } catch {
+      signedMaxDevices = undefined;
+    }
+    if (signedMaxDevices !== UNIVERSAL_MAX_DEVICES) {
+      this.audit.record({
+        actorType: 'gateway',
+        actorId: params.deviceFingerprint,
+        action: 'ANDROID_VALIDATE_PAYLOAD_POLICY_VIOLATION',
+        entityType: 'license',
+        entityId: license.license_key,
+        severity: 'critical',
+        metadata: { signedMaxDevices: signedMaxDevices ?? null, required: UNIVERSAL_MAX_DEVICES },
+        ipAddress: params.ipAddress,
+      });
+      return {
+        valid: false,
+        reason: 'ONE_DEVICE_POLICY_VIOLATION',
+        licenseStatus: license.status,
+        expiresAt: license.expires_at,
+        signatureValid,
         nextCheckHours: 24,
       };
     }
@@ -772,7 +917,7 @@ export class LicenseService {
           .prepare(`SELECT COUNT(*) AS cnt FROM devices WHERE license_id = ? AND status = 'active'`)
           .get(license.id) as { cnt: number };
 
-        if (countRow.cnt >= license.max_devices) {
+        if (countRow.cnt >= UNIVERSAL_MAX_DEVICES) {
           return { allowed: false as const, reason: 'DEVICE_LIMIT_EXCEEDED' };
         }
 

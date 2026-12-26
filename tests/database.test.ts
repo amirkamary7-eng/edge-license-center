@@ -5,7 +5,11 @@ import { describe, expect, it } from 'vitest';
 import { createDatabaseBackup, restoreDatabaseBackup } from '../src/server/db/backup';
 import { openDatabase } from '../src/server/db/connection';
 import { runMigrations } from '../src/server/db/migrator';
-import { PAYMENT_NETWORK, TELEGRAM_BOT_HANDLE } from '../src/shared/constants';
+import {
+  APPROVED_DESTINATION_WALLET_SETTING_KEY,
+  PAYMENT_NETWORK,
+  TELEGRAM_BOT_HANDLE,
+} from '../src/shared/constants';
 import type { PlanRecord, SystemSettingRecord } from '../src/shared/types';
 
 describe('SQLite Schema, Checksums, Immutability Triggers & Backup/Restore (Phase 1)', () => {
@@ -18,8 +22,10 @@ describe('SQLite Schema, Checksums, Immutability Triggers & Backup/Restore (Phas
         '002_seed_core_data.sql',
         '003_phase1_hardening.sql',
         '004_payment_concurrency_guards.sql',
+        '005_wallet_and_one_device_policy.sql',
       ]);
       expect(firstRun.skipped).toEqual([]);
+      expect(firstRun.totalAvailable).toBe(5);
 
       const secondRun = runMigrations(db);
       expect(secondRun.applied).toEqual([]);
@@ -28,8 +34,10 @@ describe('SQLite Schema, Checksums, Immutability Triggers & Backup/Restore (Phas
         '002_seed_core_data.sql',
         '003_phase1_hardening.sql',
         '004_payment_concurrency_guards.sql',
+        '005_wallet_and_one_device_policy.sql',
       ]);
-      expect(secondRun.verifiedChecksums).toBe(4);
+      expect(secondRun.verifiedChecksums).toBe(5);
+      expect(secondRun.totalAvailable).toBe(5);
 
       const tables = (
         db
@@ -86,20 +94,46 @@ describe('SQLite Schema, Checksums, Immutability Triggers & Backup/Restore (Phas
         ['EDGE_12M', 12, '16.99', 16_990_000],
       ]);
 
+      expect(plans.every((p) => p.max_devices === 1)).toBe(true);
+
       const settingsRows = db.prepare('SELECT * FROM system_settings').all() as SystemSettingRecord[];
       const map = Object.fromEntries(settingsRows.map((s) => [s.key, s.value]));
       expect(map.payment_usdc_contract).toBe(PAYMENT_NETWORK.usdcContractAddress);
-      expect(map.payment_destination_wallet).toBe(PAYMENT_NETWORK.destinationWalletAddress);
+      // Historical legacy wallet key stays preserved as immutable audit record (NOT compared to new wallet)
+      expect(map.payment_destination_wallet).toBe('0xf5fdefb5b02be3b7e16df37859dca111526bcc05');
+      // New authoritative wallet key introduced by Migration 005 matches approved wallet constant
+      expect(map[APPROVED_DESTINATION_WALLET_SETTING_KEY]).toBe(
+        PAYMENT_NETWORK.destinationWalletAddress
+      );
       expect(map.telegram_bot_handle).toBe(TELEGRAM_BOT_HANDLE);
       expect(map.payment_network).toBe('Polygon PoS');
       expect(map.payment_token_symbol).toBe('USDC');
       expect(map.system_phase).toBe('PHASE_1_HARDENED');
 
-      // Database-level BEFORE UPDATE trigger MUST block mutating immutable payment_destination_wallet
+      // Database-level BEFORE UPDATE trigger MUST block mutating immutable historical payment_destination_wallet
       expect(() =>
         db
           .prepare(`UPDATE system_settings SET value = '0x0000000000000000000000000000000000000000' WHERE key = 'payment_destination_wallet'`)
           .run()
+      ).toThrow(/IMMUTABLE_SYSTEM_SETTING/);
+
+      // Database-level BEFORE DELETE trigger MUST block deleting immutable historical payment_destination_wallet
+      expect(() =>
+        db.prepare(`DELETE FROM system_settings WHERE key = 'payment_destination_wallet'`).run()
+      ).toThrow(/IMMUTABLE_SYSTEM_SETTING/);
+
+      // Database-level BEFORE UPDATE trigger MUST block mutating immutable approved_payment_destination_wallet
+      expect(() =>
+        db
+          .prepare(`UPDATE system_settings SET value = '0x0000000000000000000000000000000000000000' WHERE key = ?`)
+          .run(APPROVED_DESTINATION_WALLET_SETTING_KEY)
+      ).toThrow(/IMMUTABLE_SYSTEM_SETTING/);
+
+      // Database-level BEFORE DELETE trigger MUST block deleting immutable approved_payment_destination_wallet
+      expect(() =>
+        db
+          .prepare(`DELETE FROM system_settings WHERE key = ?`)
+          .run(APPROVED_DESTINATION_WALLET_SETTING_KEY)
       ).toThrow(/IMMUTABLE_SYSTEM_SETTING/);
 
       // Database-level BEFORE DELETE trigger MUST block deleting immutable system_settings

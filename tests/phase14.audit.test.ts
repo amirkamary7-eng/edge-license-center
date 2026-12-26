@@ -275,8 +275,8 @@ describe('Phase 1.4 Independent Audit — Multi-Process SQLite Leases, Non-Owner
       appVersion: '2.1.0',
     });
 
-    const signedGatewayFetch = (baseUrl: string) => {
-      const ts = String(Math.floor(Date.now() / 1000));
+    const signedGatewayFetch = (baseUrl: string, timestampSec = Math.floor(Date.now() / 1000)) => {
+      const ts = String(timestampSec);
       const sig = crypto
         .createHmac('sha256', gatewaySecret)
         .update(`${ts}.${reqBody}`)
@@ -294,7 +294,8 @@ describe('Phase 1.4 Independent Audit — Multi-Process SQLite Leases, Non-Owner
       });
     };
 
-    const res1 = await signedGatewayFetch(srv1.baseUrl);
+    const ts1 = Math.floor(Date.now() / 1000);
+    const res1 = await signedGatewayFetch(srv1.baseUrl, ts1);
     expect(res1.status).toBe(200);
     const json1 = (await res1.json()) as {
       valid: boolean;
@@ -317,7 +318,13 @@ describe('Phase 1.4 Independent Audit — Multi-Process SQLite Leases, Non-Owner
       .get(superAdminTgId) as { cnt: number };
     expect(adminCount.cnt).toBe(1);
 
-    const res2 = await signedGatewayFetch(srv2.baseUrl);
+    // Replaying the exact signed request from srv1 after restart MUST be blocked with 409
+    const replayRes = await signedGatewayFetch(srv2.baseUrl, ts1);
+    expect(replayRes.status).toBe(409);
+
+    // An independent validly signed request with a distinct timestamp (within ±60s) MUST succeed
+    const ts2 = ts1 - 1;
+    const res2 = await signedGatewayFetch(srv2.baseUrl, ts2);
     expect(res2.status).toBe(200);
     const json2 = (await res2.json()) as { valid: boolean; signatureValid: boolean };
     expect(json2.valid).toBe(true);

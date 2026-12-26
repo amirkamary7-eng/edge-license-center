@@ -546,7 +546,8 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
       txHashPlaceholder: '0x...',
       submitTxCta: 'ثبت هش تراکنش',
       txSubmitting: 'در حال ثبت TxID...',
-      txSuccessDryRun: 'تراکنش در حالت DRY_RUN با موفقیت بررسی و ثبت شد.',
+      txSuccessDryRun:
+        'درخواست در حالت آزمایشی ثبت شد. این عملیات به معنی تأیید تراکنش در شبکه بلاکچین یا فعال‌سازی اشتراک نیست.',
       txSuccessLive: 'هش تراکنش با موفقیت در صف تأیید آن‌چین Polygon قرار گرفت.',
       authRequiredCheckout: 'برای ثبت سفارش واقعی، مینی‌اپ را از ربات @EDGE_LicenceBot باز کنید.',
       noOrderYet: 'ابتدا یکی از پلن‌ها را انتخاب کنید.',
@@ -946,7 +947,8 @@ export const shellDictionaries: Record<AppLocale, ShellDictionary> = {
       txHashPlaceholder: '0x...',
       submitTxCta: 'Submit TxID',
       txSubmitting: 'Submitting TxID...',
-      txSuccessDryRun: 'TxID validated and recorded in DRY_RUN mode.',
+      txSuccessDryRun:
+        'Request recorded in DRY_RUN mode. This does not mean the transaction was verified on-chain or the subscription was activated.',
       txSuccessLive: 'Transaction hash queued for Polygon PoS on-chain verification.',
       authRequiredCheckout: 'Open this Mini App inside @EDGE_LicenceBot to create a verified order.',
       noOrderYet: 'Select a plan first to create an order.',

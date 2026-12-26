@@ -28,6 +28,11 @@ describe('Payment Engine: Polygon PoS Native USDC Verifier, Anti-Front-Running, 
     '0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc';
   const senderWallet = '0x1111111111111111111111111111111111111111';
   const otherWallet = '0x2222222222222222222222222222222222222222';
+  const requiredVerifierPolicy = {
+    expectedContract: PAYMENT_NETWORK.usdcContractAddress,
+    expectedDestinationWallet: PAYMENT_NETWORK.destinationWalletAddress,
+    minConfirmations: 30,
+  } as const;
 
   const makeReceipt = (
     amountMicro: bigint = 4_990_000n,
@@ -55,6 +60,7 @@ describe('Payment Engine: Polygon PoS Native USDC Verifier, Anti-Front-Running, 
   it('verifies valid Polygon PoS Native USDC transfer with chainId=137, block timestamp window & exact payable amount', () => {
     const createdEpoch = 1_760_000_000;
     const result = verifyPolygonUsdcReceipt({
+      ...requiredVerifierPolicy,
       txHash: sampleTxHash,
       receipt: makeReceipt(4_990_123n),
       latestBlockNumber: 62500040,
@@ -81,6 +87,7 @@ describe('Payment Engine: Polygon PoS Native USDC Verifier, Anti-Front-Running, 
     // Wrong chainId (e.g. Ethereum Mainnet = 1 or Amoy = 80002)
     expect(
       verifyPolygonUsdcReceipt({
+        ...requiredVerifierPolicy,
         txHash: sampleTxHash,
         receipt: makeReceipt(4_990_123n),
         latestBlockNumber: 62500040,
@@ -92,6 +99,7 @@ describe('Payment Engine: Polygon PoS Native USDC Verifier, Anti-Front-Running, 
     // Receipt transactionHash mismatch
     expect(
       verifyPolygonUsdcReceipt({
+        ...requiredVerifierPolicy,
         txHash: sampleTxHash,
         receipt: makeReceipt(4_990_123n, { transactionHash: secondTxHash }),
         latestBlockNumber: 62500040,
@@ -103,6 +111,7 @@ describe('Payment Engine: Polygon PoS Native USDC Verifier, Anti-Front-Running, 
     // Historical tx predating order creation
     expect(
       verifyPolygonUsdcReceipt({
+        ...requiredVerifierPolicy,
         txHash: sampleTxHash,
         receipt: makeReceipt(4_990_123n),
         latestBlockNumber: 62500040,
@@ -117,6 +126,7 @@ describe('Payment Engine: Polygon PoS Native USDC Verifier, Anti-Front-Running, 
     // Transaction mined after order expiry
     expect(
       verifyPolygonUsdcReceipt({
+        ...requiredVerifierPolicy,
         txHash: sampleTxHash,
         receipt: makeReceipt(4_990_123n),
         latestBlockNumber: 62500040,
@@ -131,6 +141,7 @@ describe('Payment Engine: Polygon PoS Native USDC Verifier, Anti-Front-Running, 
     // Sender wallet mismatch
     expect(
       verifyPolygonUsdcReceipt({
+        ...requiredVerifierPolicy,
         txHash: sampleTxHash,
         receipt: makeReceipt(4_990_123n),
         latestBlockNumber: 62500040,
@@ -143,6 +154,7 @@ describe('Payment Engine: Polygon PoS Native USDC Verifier, Anti-Front-Running, 
     // Anti-front-running: exact amount mismatch (attacker submits another user's tx with different micro-offset)
     expect(
       verifyPolygonUsdcReceipt({
+        ...requiredVerifierPolicy,
         txHash: sampleTxHash,
         receipt: makeReceipt(4_990_777n),
         latestBlockNumber: 62500040,
@@ -168,6 +180,7 @@ describe('Payment Engine: Polygon PoS Native USDC Verifier, Anti-Front-Running, 
     });
     expect(
       verifyPolygonUsdcReceipt({
+        ...requiredVerifierPolicy,
         txHash: sampleTxHash,
         receipt: bridgedReceipt,
         latestBlockNumber: 62500040,
@@ -179,6 +192,7 @@ describe('Payment Engine: Polygon PoS Native USDC Verifier, Anti-Front-Running, 
     // Reverted tx & insufficient confirmations
     expect(
       verifyPolygonUsdcReceipt({
+        ...requiredVerifierPolicy,
         txHash: sampleTxHash,
         receipt: makeReceipt(4_990_000n, { status: '0x0' }),
         latestBlockNumber: 62500040,
@@ -189,6 +203,7 @@ describe('Payment Engine: Polygon PoS Native USDC Verifier, Anti-Front-Running, 
 
     expect(
       verifyPolygonUsdcReceipt({
+        ...requiredVerifierPolicy,
         txHash: sampleTxHash,
         receipt: makeReceipt(4_990_000n),
         latestBlockNumber: 62500005,
@@ -400,6 +415,7 @@ describe('Payment Engine: Polygon PoS Native USDC Verifier, Anti-Front-Running, 
     });
 
     const res = verifyPolygonUsdcReceipt({
+      ...requiredVerifierPolicy,
       txHash: sampleTxHash,
       receipt: batchReceipt,
       latestBlockNumber: 62500040,

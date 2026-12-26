@@ -1,6 +1,4 @@
-import { useState } from 'react';
 import type { DeviceRecord, LicenseRecord, SubscriptionRecord } from '../../shared/types';
-import { apiClient } from '../api';
 import { copy, type Locale } from '../i18n';
 
 interface LicensesViewProps {
@@ -14,30 +12,8 @@ export function LicensesView({
   locale,
   licenses,
   subscriptions,
-  onRefresh,
 }: LicensesViewProps) {
   const t = copy[locale];
-  const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-
-  const handleUnbind = async (licenseKey: string, fingerprint: string) => {
-    const id = `${licenseKey}:${fingerprint}`;
-    setBusyKey(id);
-    setNotice(null);
-    try {
-      await apiClient.unbindDevice(licenseKey, fingerprint);
-      setNotice(
-        locale === 'fa'
-          ? 'دستگاه با موفقیت از لایسنس جدا شد.'
-          : 'Android device unbound from license.'
-      );
-      if (onRefresh) await onRefresh();
-    } catch (err) {
-      setNotice((err as Error).message);
-    } finally {
-      setBusyKey(null);
-    }
-  };
 
   return (
     <div className="space-y-6">
@@ -46,11 +22,11 @@ export function LicensesView({
         <p className="text-sm text-[#9CA3AF]">{t.licenses.lead}</p>
       </div>
 
-      {notice && (
-        <div className="p-3.5 rounded-lg bg-[#092420] border border-[#14B8A6]/40 text-xs text-[#99F6E4]">
-          {notice}
-        </div>
-      )}
+      <div className="p-3.5 rounded-lg bg-[#092420] border border-[#14B8A6]/40 text-xs text-[#99F6E4]">
+        {locale === 'fa'
+          ? 'هر لایسنس فقط روی یک دستگاه فعال است. جداسازی خودکار غیرفعال شده و تعویض دستگاه صرفاً از طریق تیکت پشتیبانی انجام می‌شود.'
+          : 'Each license allows only 1 active device. Self-service unbinding is disabled; device replacement is handled strictly via support ticket.'}
+      </div>
 
       {licenses.length === 0 ? (
         <section className="bg-[#0E1525] border border-[#1F2C47] rounded-xl p-6 sm:p-8 space-y-3">
@@ -84,34 +60,26 @@ export function LicensesView({
                 </div>
                 {lic.devices.length > 0 && (
                   <div className="divide-y divide-[#1F2C47] border-t border-[#1F2C47] pt-2">
-                    {lic.devices.map((dev) => {
-                      const rowBusy = busyKey === `${lic.license_key}:${dev.device_fingerprint}`;
-                      return (
-                        <div
-                          key={dev.id}
-                          className="py-2 flex flex-wrap items-center justify-between gap-4"
-                        >
-                          <span className="font-mono text-[#F3F4F6]" dir="ltr">
-                            {dev.device_model ?? 'Android Device'} ({dev.device_fingerprint.slice(0, 12)})
+                    {lic.devices.map((dev) => (
+                      <div
+                        key={dev.id}
+                        className="py-2 flex flex-wrap items-center justify-between gap-4"
+                      >
+                        <span className="font-mono text-[#F3F4F6]" dir="ltr">
+                          {dev.device_model ?? 'Android Device'} ({dev.device_fingerprint.slice(0, 12)})
+                        </span>
+                        <div className="flex items-center gap-3">
+                          <span className="font-mono text-[#9CA3AF]" dir="ltr">
+                            {dev.status} · Last seen {dev.last_seen_at.slice(0, 10)}
                           </span>
-                          <div className="flex items-center gap-3">
-                            <span className="font-mono text-[#9CA3AF]" dir="ltr">
-                              {dev.status} · Last seen {dev.last_seen_at.slice(0, 10)}
+                          {dev.status === 'active' && (
+                            <span className="text-[11px] text-[#D4AF37] whitespace-nowrap">
+                              {locale === 'fa' ? 'تعویض فقط از طریق پشتیبانی' : 'Support ticket required'}
                             </span>
-                            {dev.status === 'active' && (
-                              <button
-                                type="button"
-                                disabled={rowBusy}
-                                onClick={() => handleUnbind(lic.license_key, dev.device_fingerprint)}
-                                className="px-2.5 py-1 rounded bg-[#131C31] border border-[#2B3B5E] hover:border-[#D4AF37] text-xs text-[#F3F4F6] disabled:opacity-50 whitespace-nowrap"
-                              >
-                                {locale === 'fa' ? 'جداسازی' : 'Unbind'}
-                              </button>
-                            )}
-                          </div>
+                          )}
                         </div>
-                      );
-                    })}
+                      </div>
+                    ))}
                   </div>
                 )}
               </div>
