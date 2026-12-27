@@ -98,10 +98,15 @@ test("symlink count remains unknown when the source does not expose symlink meta
   assert.equal(inventory.skippedSymlinks, null);
 });
 
-test("a non-string root module entry fails closed", () => {
-  assert.equal(shouldFailClosedOnModuleInventory({ skippedInvalidNames: 1 }), true);
+test("a non-string root module entry is counted and fails closed by the real collector", () => {
+  const inventory = collectRemoteModuleNamesFromMap({ "README.md": 7 }, TOKEN, APP_ID);
+  assert.equal(inventory.skippedInvalidNames, 1);
+  assert.equal(shouldFailClosedOnModuleInventory(inventory), true);
 });
 
-test("invalid entries in tasks scope fail closed", () => {
-  assert.equal(shouldFailClosedOnModuleInventory({ skippedInvalidNames: 1 }), true);
+test("invalid entries in tasks scope are counted and fail closed by the real collector", () => {
+  const inventory = collectRemoteModuleNamesFromMap({ "tasks/job.js": 7 }, TOKEN, APP_ID);
+  assert.equal(inventory.skippedInvalidNames, 1);
+  assert.equal(inventory.wrapperDiagnostics.tasksDirUncertain, true);
+  assert.equal(shouldFailClosedOnModuleInventory(inventory), true);
 });
