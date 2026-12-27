@@ -69,7 +69,11 @@ jobs:
           node --input-type=module -e '
             import https from "node:https";
             import crypto from "node:crypto";
-            import { shouldFailClosedOnModuleInventory } from "./scripts/tgcloud/inventory-validation.js";
+            import { resolve } from "node:path";
+            import { pathToFileURL } from "node:url";
+            const { shouldFailClosedOnModuleInventory } = await import(
+              pathToFileURL(resolve(process.cwd(), "scripts/tgcloud/inventory-validation.js")).href
+            );
 
             const API_HOST = "cloud.telegram.org";
             const API_PORT = 443;
