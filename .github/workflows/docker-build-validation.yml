@@ -81,7 +81,7 @@ jobs:
             test -f /app/dist/index.html
             test -f /app/dist-server/server.mjs
             ls -la /app/dist-server/migrations
-            for m in 001_initial_schema.sql 002_seed_core_data.sql 003_phase1_hardening.sql 004_payment_concurrency_guards.sql; do
+            for m in 001_initial_schema.sql 002_seed_core_data.sql 003_phase1_hardening.sql 004_payment_concurrency_guards.sql 005_wallet_and_one_device_policy.sql; do
               test -f "/app/dist-server/migrations/$m"
             done
             node -e "import(\"better-sqlite3\").then(m => { const Db = m.default; const db = new Db(\":memory:\"); console.log(\"SQLite ok:\", db.prepare(\"SELECT 1 AS ok\").get()); db.close(); })"
