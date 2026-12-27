@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { shouldFailClosedOnModuleInventory } from "../../scripts/tgcloud/inventory-validation.js";
 
-test("workflow imports and applies the shared module-inventory gate", async () => {
+test("workflow resolves the shared validator from the workspace root and applies the gate", async () => {
   const workflow = await readFile(new URL("../../.github/workflows/tgcloud-remote-inventory.yml", import.meta.url), "utf8");
-  assert.match(workflow, /import \{ shouldFailClosedOnModuleInventory \} from "\.\/scripts\/tgcloud\/inventory-validation\.js"/);
+  assert.match(workflow, /pathToFileURL\(resolve\(process\.cwd\(\), "scripts\/tgcloud\/inventory-validation\.js"\)\)\.href/);
   assert.match(workflow, /shouldFailClosedOnModuleInventory\(modInv\)\s*\|\|/);
 });
 
