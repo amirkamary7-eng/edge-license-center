@@ -69,6 +69,7 @@ jobs:
           node --input-type=module -e '
             import https from "node:https";
             import crypto from "node:crypto";
+            import { shouldFailClosedOnModuleInventory } from "./scripts/tgcloud/inventory-validation.js";
 
             const API_HOST = "cloud.telegram.org";
             const API_PORT = 443;
@@ -1039,6 +1040,7 @@ jobs:
                   malformedOscDetected ||
                   !getOk ||
                   !modInv.remoteDirPresent ||
+                  shouldFailClosedOnModuleInventory(modInv) ||
                   !revInfo.parseOk ||
                   hasUnknownWrapper ||
                   modInv.wrapperDiagnostics.tasksDirUncertain ||
