@@ -241,6 +241,19 @@ test("schedule input depth 32 and node count 10000 are accepted; next values fai
   assert.equal(parseSchedulesFromObject({
     nodes_10001: { ...VALID_ENTRY, input: Array.from({ length: 10000 }, () => "x") },
   }, TOKEN, APP_ID).parseOk, false);
+
+  let accessed = 0;
+  const wideArray = new Proxy(new Array(20000).fill("x"), {
+    get(target, property, receiver) {
+      if (typeof property === "string" && /^\\d+$/.test(property)) accessed += 1;
+      return Reflect.get(target, property, receiver);
+    },
+  });
+  const shortCircuit = parseSchedulesFromObject({
+    short_circuit: { ...VALID_ENTRY, input: wideArray },
+  }, TOKEN, APP_ID);
+  assert.equal(shortCircuit.parseOk, false);
+  assert.ok(accessed <= 10000, `expected traversal to stop at the node cap, accessed ${accessed}`);
 });
 
 
