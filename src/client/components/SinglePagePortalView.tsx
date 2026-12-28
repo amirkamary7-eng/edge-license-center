@@ -504,6 +504,10 @@ export function SinglePagePortalView({
     const opener = tg?.openTelegramLink ?? winTg?.openTelegramLink;
     if (typeof opener === 'function') {
       opener(url);
+      return;
+    }
+    if (typeof window !== 'undefined') {
+      window.open(url, '_blank', 'noopener,noreferrer');
     }
   };
 
@@ -755,8 +759,8 @@ export function SinglePagePortalView({
         </section>
 
         {/* 3. Quick Actions: Support & FAQ */}
-        <section aria-label={copy.quickActions.sectionTitle} className="space-y-3">
-          <h2 className="text-sm font-semibold text-[var(--edge-text-secondary)] px-0.5">
+        <section aria-label={copy.quickActions.sectionTitle} className="space-y-2">
+          <h2 className="text-xs font-semibold text-[var(--edge-text-secondary)] px-0.5">
             {copy.quickActions.sectionTitle}
           </h2>
           <div className="grid grid-cols-2 gap-2.5 items-stretch">
