@@ -714,7 +714,6 @@ export function SubscriptionCarouselView({
         locale={locale}
         plans={plans}
         isRenewal={isRenewal}
-        pauseAutoAdvance={detailPlan !== null || checkoutPlan !== null}
         onSelectPlan={handleOpenDetail}
       />
 
