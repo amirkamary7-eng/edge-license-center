@@ -93,14 +93,12 @@ export interface SubscriptionPlanCarouselProps {
  * - Initial mount centers `EDGE_12M`; pagination follows manual horizontal swipes.
  * - Live-subscribes to OS `prefers-reduced-motion` changes during the session.
  * - Independent hover/focus/manual-cooldown pause flags so `mouseLeave` / `blur` never bypass an active cooldown.
- * - 44x44px minimum touch targets on pagination dots and prev/next controls; keyboard-accessible cards (Enter/Space)
- *   without nested interactive buttons, plus double-activation lock.
+ * - Compact accessible pagination and keyboard-operable cards (Enter/Space), plus double-activation lock.
  */
 export function SubscriptionPlanCarousel({
   locale,
   plans,
   isRenewal = false,
-  pauseAutoAdvance = false,
   webApp,
   onSelectPlan,
 }: SubscriptionPlanCarouselProps) {
