@@ -654,13 +654,13 @@ function scanScheduleEntryFields(entry, token, expectedAppId) {
     visited += 1;
     if (visited > MAX_INPUT_NODES || depth > MAX_INPUT_DEPTH) {
       invalidStructure = true;
-      return;
+      return false;
     }
     if (typeof value === "string") {
       scanString(value);
-      return;
+      return true;
     }
-    if (value === null || typeof value === "boolean" || typeof value === "number") return;
+    if (value === null || typeof value === "boolean" || typeof value === "number") return true;
     if (Array.isArray(value) || isPlainObject(value)) {
       if (seen.has(value)) {
         invalidStructure = true;
