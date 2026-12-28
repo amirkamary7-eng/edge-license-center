@@ -828,7 +828,6 @@ export function SinglePagePortalView({
             locale={locale}
             plans={plans}
             isRenewal={isRenewal}
-            pauseAutoAdvance={activeModal !== null}
             webApp={webApp}
             onSelectPlan={handleOpenPlanDetail}
           />
