@@ -64,20 +64,65 @@ test("GET and tasks schedule parsers both reject malformed typed fields", () => 
   assert.equal(fromTasks.skippedInvalid, fromGet.skippedInvalid);
 });
 
-test("missing and explicit null schedules have consistent fail-closed semantics", () => {
-  const getMissing = parseSchedulesFromObject(undefined, TOKEN, APP_ID);
-  const tasksMissing = parseTasksResultObject({ queue: { pending: 0, running: 0 } }, TOKEN, APP_ID);
-  const getNull = parseSchedulesFromObject(null, TOKEN, APP_ID);
-  const tasksNull = parseTasksResultObject({ queue: { pending: 0, running: 0 }, schedules: null }, TOKEN, APP_ID);
+test("missing and explicit null schedules are both reported as NOT_REPORTED", () => {
+  for (const value of [undefined, null]) {
+    const fromGet = parseSchedulesFromObject(value, TOKEN, APP_ID);
+    const fromTasks = parseTasksResultObject({
+      queue: { pending: 0, running: 0 },
+      ...(value === undefined ? {} : { schedules: value }),
+    }, TOKEN, APP_ID);
+    assert.equal(fromGet.present, false);
+    assert.equal(fromTasks.schedPresent, false);
+    assert.equal(fromGet.parseOk, true);
+    assert.equal(fromTasks.schedParseOk, true);
+    assert.deepEqual(fromGet.names, []);
+    assert.deepEqual(fromTasks.scheduleNames, []);
+  }
+});
 
-  assert.equal(getMissing.present, false);
-  assert.equal(tasksMissing.schedPresent, false);
-  assert.equal(getMissing.parseOk, true);
-  assert.equal(tasksMissing.schedParseOk, true);
-  assert.equal(getNull.present, true);
-  assert.equal(tasksNull.schedPresent, true);
-  assert.equal(getNull.parseOk, false);
-  assert.equal(tasksNull.schedParseOk, false);
+test("empty schedule entries remain accepted pending an authoritative server schema", () => {
+  const parsed = parseSchedulesFromObject({ legacy_or_minimal: {} }, TOKEN, APP_ID);
+  assert.equal(parsed.parseOk, true);
+  assert.deepEqual(parsed.names, ["legacy_or_minimal"]);
+});
+
+test("nested schedule input is recursively scanned for credential patterns and OSC", () => {
+  const credential = parseSchedulesFromObject({
+    nested: { ...VALID_ENTRY, input: { config: ["safe", { header: "Authorization: Bearer hidden-value" }] } },
+  }, TOKEN, APP_ID);
+  assert.equal(credential.secretLeak, true);
+
+  const osc = parseSchedulesFromObject({
+    nested: { ...VALID_ENTRY, input: { config: ["safe", "\u001b]0;unexpected"] } },
+  }, TOKEN, APP_ID);
+  assert.equal(osc.malformedOsc, true);
+});
+
+test("cyclic or excessively nested schedule input fails closed without throwing", () => {
+  const cyclic = {};
+  cyclic.self = cyclic;
+  const parsed = parseSchedulesFromObject({
+    nested: { ...VALID_ENTRY, input: cyclic },
+  }, TOKEN, APP_ID);
+  assert.equal(parsed.parseOk, false);
+  assert.equal(parsed.skippedInvalid, 1);
+});
+
+test("null or undefined module sources are omitted for ordinary modules but unknown for task wrappers", () => {
+  const inventory = collectRemoteModuleNamesFromMap({
+    "README.md": null,
+    "tasks/tmpNonStorageP1Digest.js": undefined,
+  }, TOKEN, APP_ID);
+  assert.equal(inventory.remoteDirPresent, true);
+  assert.equal(inventory.skippedInvalidNames, 0);
+  assert.equal(inventory.wrapperPresence["tasks/tmpNonStorageP1Digest.js"], "UNKNOWN");
+  assert.equal(inventory.wrapperDiagnostics.skippedUnrelated, 1);
+});
+
+test("an unreported ordinary task source keeps the task directory uncertain", () => {
+  const inventory = collectRemoteModuleNamesFromMap({ "tasks/job.js": null }, TOKEN, APP_ID);
+  assert.equal(inventory.wrapperDiagnostics.tasksDirUncertain, true);
+  assert.ok(Object.values(inventory.wrapperPresence).every((value) => value === "UNKNOWN"));
 });
 
 test("credential-bearing schedule fields are detected on both API paths", () => {

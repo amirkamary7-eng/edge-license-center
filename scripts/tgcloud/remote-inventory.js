@@ -534,6 +534,18 @@ export function collectRemoteModuleNamesFromMap(canonicalModules, token, expecte
       continue;
     }
 
+    if (val === null || val === undefined) {
+      // A missing source value is not proof of an invalid ordinary module.
+      // Sensitive task/wrapper paths remain UNKNOWN and therefore fail closed.
+      const normalized = rawKey;
+      if (normalized === "tasks" || normalized.startsWith("tasks/") || matchWrapperCandidates(rawKey).length > 0) {
+        markSuspicious(rawKey, "TARGET_SOURCE_NOT_REPORTED", "TASKS_SOURCE_NOT_REPORTED");
+      } else {
+        skippedUnrelated += 1;
+      }
+      continue;
+    }
+
     if (typeof val !== "string") {
       skippedInvalidNames += 1;
       unexpectedInTasks += rawKey.startsWith("tasks/") ? 1 : 0;
@@ -610,21 +622,65 @@ export function collectRemoteModuleNamesFromMap(canonicalModules, token, expecte
 function scanScheduleEntryFields(entry, token, expectedAppId) {
   let secretLeak = false;
   let malformedOsc = false;
-  if (!isPlainObject(entry)) return { secretLeak, malformedOsc };
-  for (const fk of ["task", "cron"]) {
-    if (typeof entry[fk] === "string") {
-      const sf = stripAnsi(entry[fk]);
-      if (detectSecretLeak(entry[fk], token, expectedAppId) || detectSecretLeak(sf, token, expectedAppId)) {
-        secretLeak = true;
-      }
-      if (MALFORMED_OSC_RE.test(sf)) malformedOsc = true;
+  let invalidStructure = false;
+  if (!isPlainObject(entry)) return { secretLeak, malformedOsc, invalidStructure };
+
+  const scanString = (value) => {
+    const stripped = stripAnsi(value);
+    if (detectSecretLeak(value, token, expectedAppId) || detectSecretLeak(stripped, token, expectedAppId)) {
+      secretLeak = true;
     }
+    if (MALFORMED_OSC_RE.test(stripped)) malformedOsc = true;
+  };
+
+  for (const fk of ["task", "cron"]) {
+    if (typeof entry[fk] === "string") scanString(entry[fk]);
   }
-  return { secretLeak, malformedOsc };
+
+  // The vendor schema documents schedule entry.input. Inspect nested keys and
+  // values without serializing the object (which could throw on cycles).
+  const seen = new WeakSet();
+  let visited = 0;
+  const MAX_INPUT_DEPTH = 32;
+  const MAX_INPUT_NODES = 10000;
+  const visit = (value, depth) => {
+    visited += 1;
+    if (visited > MAX_INPUT_NODES || depth > MAX_INPUT_DEPTH) {
+      invalidStructure = true;
+      return;
+    }
+    if (typeof value === "string") {
+      scanString(value);
+      return;
+    }
+    if (value === null || typeof value === "boolean" || typeof value === "number") return;
+    if (Array.isArray(value) || isPlainObject(value)) {
+      if (seen.has(value)) {
+        invalidStructure = true;
+        return;
+      }
+      seen.add(value);
+      if (Array.isArray(value)) {
+        for (const item of value) visit(item, depth + 1);
+      } else {
+        for (const [key, child] of Object.entries(value)) {
+          scanString(key);
+          visit(child, depth + 1);
+        }
+      }
+      return;
+    }
+    invalidStructure = true;
+  };
+  if (Object.prototype.hasOwnProperty.call(entry, "input")) visit(entry.input, 0);
+
+  return { secretLeak, malformedOsc, invalidStructure };
 }
 
 function parseScheduleMap(schedulesObj, token, expectedAppId) {
-  if (schedulesObj === undefined) {
+  if (schedulesObj === undefined || schedulesObj === null) {
+    // The vendor client treats omitted and explicit null schedules as
+    // "not reported", not as an empty schedule map or malformed schema.
     return { present: false, parseOk: true, error: null, names: [], skippedInvalid: 0, secretLeak: false, malformedOsc: false };
   }
   if (!isPlainObject(schedulesObj)) {
@@ -658,6 +714,7 @@ function parseScheduleMap(schedulesObj, token, expectedAppId) {
 
     if (
       fieldsOk &&
+      !fieldScan.invalidStructure &&
       !FORBIDDEN_KEYS.has(k) &&
       SAFE_SCHED_NAME_RE.test(k) &&
       !detectSecretLeak(k, token, expectedAppId)
@@ -869,6 +926,15 @@ async function main() {
           skippedInvalid: 0,
         };
       }
+    } else if (getOk && !schedGet.present && tasksOk && !tasksParsed.schedPresent) {
+      schedulesSummary = {
+        source: "none",
+        status: "NOT_REPORTED",
+        parseOk: true,
+        error: null,
+        names: [],
+        skippedInvalid: 0,
+      };
     } else if (getOk && !schedGet.present && !tasksOk && tasksRes.errCat === "UNSUPPORTED_TASKS_API") {
       schedulesSummary = {
         source: "none",
