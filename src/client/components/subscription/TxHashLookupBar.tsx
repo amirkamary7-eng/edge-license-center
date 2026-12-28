@@ -85,7 +85,7 @@ export function TxHashLookupBar({ locale, paymentMode }: TxHashLookupBarProps) {
             />
             <input
               type="text"
-              dir="ltr"
+              dir={trimmed.length > 0 ? 'ltr' : locale === 'fa' ? 'rtl' : 'ltr'}
               value={txInput}
               onChange={(event) => {
                 setTxInput(event.target.value);
@@ -94,15 +94,16 @@ export function TxHashLookupBar({ locale, paymentMode }: TxHashLookupBarProps) {
               spellCheck={false}
               autoComplete="off"
               aria-label={locale === 'fa' ? 'هش تراکنش Polygon PoS' : 'Polygon PoS transaction hash'}
-              placeholder={locale === 'fa' ? '0x… هش تراکنش را وارد کنید' : 'Paste transaction hash (0x…)'}
+              placeholder={locale === 'fa' ? 'هش تراکنش 0x را وارد کنید' : 'Paste transaction hash (0x…)'}
               data-testid="tx-lookup-input"
               className="min-h-[46px] w-full rounded-xl border border-[var(--edge-border-strong)] bg-[var(--edge-bg-canvas)] pe-3 ps-9 text-xs font-mono text-[var(--edge-text-primary)] placeholder:text-[var(--edge-text-muted)] transition-colors focus:border-[#D4AF37] focus:outline-none"
             />
           </div>
           <button
             type="submit"
+            disabled={!isLive}
             data-testid="tx-lookup-submit"
-            className="inline-flex min-h-[46px] shrink-0 items-center justify-center gap-2 rounded-xl border border-[var(--edge-border-gold)] bg-[#D4AF37] px-4 text-xs font-bold text-[#03060B] transition-[filter,transform] hover:brightness-105 active:scale-[0.98]"
+            className="inline-flex min-h-[46px] shrink-0 items-center justify-center gap-2 rounded-xl border border-[var(--edge-border-gold)] bg-[#D4AF37] px-4 text-xs font-bold text-[#03060B] transition-[filter,transform,opacity] hover:brightness-105 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:bg-[var(--edge-surface-2)] disabled:text-[var(--edge-text-muted)] disabled:border-[var(--edge-border-subtle)]"
           >
             <Search className="h-3.5 w-3.5" aria-hidden="true" />
             {locale === 'fa' ? 'بررسی قالب' : 'Check format'}

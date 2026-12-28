@@ -58,6 +58,7 @@ export interface SinglePageCopy {
     pendingOrderNotice: string;
     pendingOrderCta: string;
     viewPlansCta: string;
+    openBotCta: string;
     retryCta: string;
     ownerConsoleCta: string;
   };
@@ -183,7 +184,8 @@ const FA_COPY: SinglePageCopy = {
     devicesLabel: 'دستگاه‌های متصل',
     pendingOrderNotice: 'یک سفارش در انتظار پرداخت یا تأیید دارید',
     pendingOrderCta: 'ادامه پرداخت / ثبت TxID',
-    viewPlansCta: 'ورود به ربات رسمی',
+    viewPlansCta: 'مشاهده پلن‌ها',
+    openBotCta: 'ورود به ربات رسمی',
     retryCta: 'تلاش مجدد',
     ownerConsoleCta: 'کنسول مدیریت مالک',
   },
@@ -400,7 +402,8 @@ const EN_COPY: SinglePageCopy = {
     devicesLabel: 'Bound Devices',
     pendingOrderNotice: 'You have an order awaiting payment or verification',
     pendingOrderCta: 'Continue Checkout / Submit TxID',
-    viewPlansCta: 'Open Official Bot',
+    viewPlansCta: 'View Plans',
+    openBotCta: 'Open Official Bot',
     retryCta: 'Retry',
     ownerConsoleCta: 'Owner Console',
   },

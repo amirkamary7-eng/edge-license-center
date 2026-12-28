@@ -1,4 +1,4 @@
-import { Smartphone, Sparkles } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Smartphone, Sparkles } from 'lucide-react';
 import {
   useCallback,
   useEffect,
@@ -208,7 +208,7 @@ export function SubscriptionPlanCarousel({
         programmaticScrollRef.current = false;
         programmaticResetTimerRef.current = null;
       },
-      behavior === 'auto' ? 80 : 450
+      behavior === 'auto' ? 180 : 450
     );
   }, []);
 
@@ -235,6 +235,22 @@ export function SubscriptionPlanCarousel({
     if (!programmaticScrollRef.current) return;
     alignToIndex(activeIndex, reducedMotion ? 'auto' : 'smooth');
   }, [activeIndex, reducedMotion, alignToIndex]);
+
+  // Keep active plan centered when document direction flips between RTL and LTR
+  const prevLocaleRef = useRef(locale);
+  useEffect(() => {
+    if (prevLocaleRef.current === locale) return;
+    prevLocaleRef.current = locale;
+    if (plans.length === 0) return;
+    const rafId =
+      typeof requestAnimationFrame === 'function'
+        ? requestAnimationFrame(() => alignToIndex(activeIndex, 'auto'))
+        : null;
+    if (rafId === null) alignToIndex(activeIndex, 'auto');
+    return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
+    };
+  }, [locale, plans.length, activeIndex, alignToIndex]);
 
   // Sync activeIndex when the user manually swipes horizontally (direction-agnostic RTL & LTR)
   const handleTrackScroll = () => {
@@ -353,13 +369,13 @@ export function SubscriptionPlanCarousel({
       }}
       className="space-y-2.5"
     >
-      {/* Minimal pagination; plan cards are navigated by horizontal swipe. */}
-      <div className="flex justify-center">
+      {/* Touch-safe Controls Row: 44x44px Pagination Dots + Desktop/A11y Prev/Next */}
+      <div className="flex items-center justify-between gap-1">
         <div
           role="tablist"
           data-testid="carousel-pagination"
           aria-label={t.subscription.plansPreviewTitle}
-          className="flex items-center gap-1"
+          className="flex items-center gap-0"
         >
           {plans.map((plan, idx) => {
             const isSelected = idx === activeIndex;
@@ -373,19 +389,44 @@ export function SubscriptionPlanCarousel({
                 aria-label={planName}
                 data-carousel-dot={idx}
                 onClick={() => handleJumpTo(idx)}
-                className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-full"
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl"
               >
                 <span
                   aria-hidden="true"
                   className={`h-1.5 rounded-full transition-[width,background-color] duration-200 ${
                     isSelected
-                      ? 'w-5 bg-gradient-to-r from-[#D4AF37] to-[#20B2AA]'
+                      ? 'w-6 bg-gradient-to-r from-[#D4AF37] to-[#20B2AA]'
                       : 'w-1.5 bg-[var(--edge-border-strong)]'
                   }`}
                 />
               </button>
             );
           })}
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            data-testid="carousel-prev-btn"
+            aria-label={t.subscription.prevPlanLabel}
+            onClick={() =>
+              handleJumpTo(getNextCarouselIndex(activeIndex, plans.length, -1))
+            }
+            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl bg-[var(--edge-surface-1)] border border-[var(--edge-border-subtle)] text-[var(--edge-text-secondary)] hover:text-[#9a7411] dark:hover:text-[#F0D27A] hover:border-[var(--edge-border-gold)] transition-colors"
+          >
+            <ChevronLeft className="w-4 h-4 rtl:rotate-180" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            data-testid="carousel-next-btn"
+            aria-label={t.subscription.nextPlanLabel}
+            onClick={() =>
+              handleJumpTo(getNextCarouselIndex(activeIndex, plans.length, 1))
+            }
+            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl bg-[var(--edge-surface-1)] border border-[var(--edge-border-subtle)] text-[var(--edge-text-secondary)] hover:text-[#9a7411] dark:hover:text-[#F0D27A] hover:border-[var(--edge-border-gold)] transition-colors"
+          >
+            <ChevronRight className="w-4 h-4 rtl:rotate-180" aria-hidden="true" />
+          </button>
         </div>
       </div>
 

@@ -739,11 +739,27 @@ export function SinglePagePortalView({
                 >
                   {copy.hero.retryCta}
                 </ActionButton>
+              ) : !isAuthenticated ? (
+                <>
+                  <ActionButton
+                    variant="primary"
+                    onClick={() => openExternalTelegram(TELEGRAM_BOT_URL)}
+                    trailingIcon={<ExternalLink className="w-4 h-4" />}
+                  >
+                    {copy.hero.openBotCta}
+                  </ActionButton>
+                  <ActionButton
+                    variant="secondary"
+                    size="sm"
+                    onClick={scrollToPlans}
+                  >
+                    {copy.hero.viewPlansCta}
+                  </ActionButton>
+                </>
               ) : (
                 <ActionButton
                   variant="primary"
-                  onClick={() => openExternalTelegram(TELEGRAM_BOT_URL)}
-                  trailingIcon={<ExternalLink className="w-4 h-4" />}
+                  onClick={scrollToPlans}
                 >
                   {copy.hero.viewPlansCta}
                 </ActionButton>
@@ -850,6 +866,38 @@ export function SinglePagePortalView({
           ) : null}
         </section>
 
+        {/* 5.5. Concise EDGE Introduction */}
+        <section
+          aria-label={copy.intro.title}
+          data-testid="edge-introduction"
+          className="rounded-3xl p-5 sm:p-6 bg-[var(--edge-surface-2)] border border-[var(--edge-border-subtle)] space-y-5"
+        >
+          <div className="space-y-1.5">
+            <div className="text-xs font-medium text-[#9a7411] dark:text-[#D4AF37]">
+              {copy.intro.eyebrow}
+            </div>
+            <h2 className="text-lg font-semibold text-[var(--edge-text-primary)]">
+              {copy.intro.title}
+            </h2>
+            <p className="text-sm text-[var(--edge-text-secondary)] leading-relaxed">
+              {renderBidiText(copy.intro.summary, locale)}
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-4 border-t border-[var(--edge-border-subtle)]">
+            {copy.intro.pillars.map((pillar) => (
+              <div key={pillar.title} className="space-y-1">
+                <h3 className="text-xs font-semibold text-[var(--edge-text-primary)]">
+                  {renderBidiText(pillar.title, locale)}
+                </h3>
+                <p className="text-xs text-[var(--edge-text-secondary)] leading-relaxed">
+                  {renderBidiText(pillar.detail, locale)}
+                </p>
+              </div>
+            ))}
+          </div>
+        </section>
+
         {/* 6. Minimal Footer with Legal & Info Modal Triggers */}
         <footer
           data-testid="portal-footer"
@@ -895,14 +943,14 @@ export function SinglePagePortalView({
 
           <div className="flex flex-col sm:flex-row items-center justify-center gap-2.5 text-[11px] text-[var(--edge-text-muted)]">
             <span dir="ltr">{copy.footer.copyright}</span>
-            <span aria-hidden="true">·</span>
+            <span aria-hidden="true" className="hidden sm:inline">·</span>
             <div role="group" aria-label={copy.footer.langSwitchLabel} className="inline-flex items-center gap-1.5 rounded-full border border-[var(--edge-border-subtle)] bg-[var(--edge-surface-1)] px-2.5 py-1">
               <button
                 type="button"
                 data-testid="footer-lang-fa"
                 onClick={() => onLocaleChange('fa')}
                 aria-pressed={locale === 'fa'}
-                className={`min-h-[30px] px-2 rounded-full transition-colors ${
+                className={`min-h-[36px] px-2.5 rounded-full transition-colors ${
                   locale === 'fa'
                     ? 'text-[#9a7411] dark:text-[#F0D27A] font-semibold'
                     : 'hover:text-[var(--edge-text-primary)]'
@@ -916,7 +964,7 @@ export function SinglePagePortalView({
                 data-testid="footer-lang-en"
                 onClick={() => onLocaleChange('en')}
                 aria-pressed={locale === 'en'}
-                className={`min-h-[30px] px-2 rounded-full transition-colors ${
+                className={`min-h-[36px] px-2.5 rounded-full transition-colors ${
                   locale === 'en'
                     ? 'text-[#9a7411] dark:text-[#F0D27A] font-semibold'
                     : 'hover:text-[var(--edge-text-primary)]'
