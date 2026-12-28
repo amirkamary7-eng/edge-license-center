@@ -1,9 +1,4 @@
-import {
-  ChevronLeft,
-  ChevronRight,
-  Smartphone,
-  Sparkles,
-} from 'lucide-react';
+import { Smartphone, Sparkles } from 'lucide-react';
 import {
   useCallback,
   useEffect,
@@ -94,8 +89,8 @@ export interface SubscriptionPlanCarouselProps {
 
 /**
  * Reusable compact horizontal floating plan carousel (Phase BOT 1.3.B hardened):
- * - Auto-advances every 5s via a single managed interval unless paused or reduced-motion is active.
- * - Initial mount immediately centers `EDGE_12M` horizontally so active card, dot, and glow match from frame 1.
+ * - User-controlled horizontal swipe only; no arrows and no auto-advance.
+ * - Initial mount centers `EDGE_12M`; pagination follows manual horizontal swipes.
  * - Live-subscribes to OS `prefers-reduced-motion` changes during the session.
  * - Independent hover/focus/manual-cooldown pause flags so `mouseLeave` / `blur` never bypass an active cooldown.
  * - 44x44px minimum touch targets on pagination dots and prev/next controls; keyboard-accessible cards (Enter/Space)
@@ -121,7 +116,6 @@ export function SubscriptionPlanCarousel({
   const pointerDownRef = useRef(false);
   const cooldownActiveRef = useRef(false);
 
-  const autoAdvanceTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const resumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const programmaticResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -193,7 +187,6 @@ export function SubscriptionPlanCarousel({
   // Clear all timers strictly on unmount
   useEffect(() => {
     return () => {
-      if (autoAdvanceTimerRef.current) clearInterval(autoAdvanceTimerRef.current);
       if (resumeTimerRef.current) clearTimeout(resumeTimerRef.current);
       if (scrollSyncTimerRef.current) clearTimeout(scrollSyncTimerRef.current);
       if (programmaticResetTimerRef.current) clearTimeout(programmaticResetTimerRef.current);
@@ -245,27 +238,6 @@ export function SubscriptionPlanCarousel({
     if (!programmaticScrollRef.current) return;
     alignToIndex(activeIndex, reducedMotion ? 'auto' : 'smooth');
   }, [activeIndex, reducedMotion, alignToIndex]);
-
-  // Single managed auto-advance interval (never spawns duplicate intervals)
-  useEffect(() => {
-    if (autoAdvanceTimerRef.current) {
-      clearInterval(autoAdvanceTimerRef.current);
-      autoAdvanceTimerRef.current = null;
-    }
-    if (plans.length <= 1 || isPaused || reducedMotion || pauseAutoAdvance) {
-      return undefined;
-    }
-    autoAdvanceTimerRef.current = setInterval(() => {
-      programmaticScrollRef.current = true;
-      setActiveIndex((prev) => getNextCarouselIndex(prev, plans.length, 1));
-    }, SUBSCRIPTION_CAROUSEL_INTERVAL_MS);
-    return () => {
-      if (autoAdvanceTimerRef.current) {
-        clearInterval(autoAdvanceTimerRef.current);
-        autoAdvanceTimerRef.current = null;
-      }
-    };
-  }, [plans.length, isPaused, reducedMotion, pauseAutoAdvance]);
 
   // Sync activeIndex when the user manually swipes horizontally (direction-agnostic RTL & LTR)
   const handleTrackScroll = () => {
@@ -384,13 +356,13 @@ export function SubscriptionPlanCarousel({
       }}
       className="space-y-2.5"
     >
-      {/* Compact Controls Row: 44x44px touch-safe Dots + Prev/Next */}
-      <div className="flex items-center justify-between gap-1">
+      {/* Minimal pagination; plan cards are navigated by horizontal swipe. */}
+      <div className="flex justify-center">
         <div
           role="tablist"
           data-testid="carousel-pagination"
           aria-label={t.subscription.plansPreviewTitle}
-          className="flex items-center gap-0"
+          className="flex items-center gap-1"
         >
           {plans.map((plan, idx) => {
             const isSelected = idx === activeIndex;
@@ -404,44 +376,19 @@ export function SubscriptionPlanCarousel({
                 aria-label={planName}
                 data-carousel-dot={idx}
                 onClick={() => handleJumpTo(idx)}
-                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl"
+                className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-full"
               >
                 <span
                   aria-hidden="true"
                   className={`h-1.5 rounded-full transition-[width,background-color] duration-200 ${
                     isSelected
-                      ? 'w-6 bg-gradient-to-r from-[#D4AF37] to-[#20B2AA]'
+                      ? 'w-5 bg-gradient-to-r from-[#D4AF37] to-[#20B2AA]'
                       : 'w-1.5 bg-[var(--edge-border-strong)]'
                   }`}
                 />
               </button>
             );
           })}
-        </div>
-
-        <div className="flex items-center gap-1 shrink-0">
-          <button
-            type="button"
-            data-testid="carousel-prev-btn"
-            aria-label={t.subscription.prevPlanLabel}
-            onClick={() =>
-              handleJumpTo(getNextCarouselIndex(activeIndex, plans.length, -1))
-            }
-            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl bg-[var(--edge-surface-1)] border border-[var(--edge-border-subtle)] text-[var(--edge-text-secondary)] hover:text-[#9a7411] dark:hover:text-[#F0D27A] hover:border-[var(--edge-border-gold)] transition-colors"
-          >
-            <ChevronLeft className="w-4 h-4 rtl:rotate-180" aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            data-testid="carousel-next-btn"
-            aria-label={t.subscription.nextPlanLabel}
-            onClick={() =>
-              handleJumpTo(getNextCarouselIndex(activeIndex, plans.length, 1))
-            }
-            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl bg-[var(--edge-surface-1)] border border-[var(--edge-border-subtle)] text-[var(--edge-text-secondary)] hover:text-[#9a7411] dark:hover:text-[#F0D27A] hover:border-[var(--edge-border-gold)] transition-colors"
-          >
-            <ChevronRight className="w-4 h-4 rtl:rotate-180" aria-hidden="true" />
-          </button>
         </div>
       </div>
 
