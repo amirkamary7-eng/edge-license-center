@@ -212,7 +212,7 @@ test("generic HTTP and server or gateway failures never map to UNSUPPORTED_TASKS
   for (const status of [405, 500, 501, 502, 503, 504]) {
     assert.equal(classifyHttpOrEnvelopeError(status, { description: "Tasks API unsupported" }, "", true).errCat, "HTTP_ERROR");
   }
-  assert.equal(classifyHttpOrEnvelopeError(200, { error: "gateway error" }, "", true).errCat, "UNKNOWN_API_ERROR");
+  assert.equal(classifyHttpOrEnvelopeError(200, { error: "gateway error" }, "", true).errCat, "HTTP_ERROR");
   assert.equal(classifyHttpOrEnvelopeError(200, { error_type: "UNKNOWN_METHOD" }, "", false).errCat, "UNKNOWN_API_ERROR");
 });
 
