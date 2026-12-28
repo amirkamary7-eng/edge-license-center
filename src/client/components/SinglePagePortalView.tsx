@@ -14,7 +14,6 @@
 
 import {
   AlertTriangle,
-  ArrowDown,
   Bell,
   ChevronDown,
   Clock,
@@ -505,10 +504,19 @@ export function SinglePagePortalView({
     const opener = tg?.openTelegramLink ?? winTg?.openTelegramLink;
     if (typeof opener === 'function') {
       opener(url);
+      return;
+    }
+    if (typeof window !== 'undefined') {
+      window.open(url, '_blank', 'noopener,noreferrer');
     }
   };
 
   const isRenewal = heroState === 'ACTIVE PRO' || heroState === 'EXPIRED';
+
+  const scrollToPlans = () => {
+    if (typeof document === 'undefined') return;
+    document.getElementById('edge-plans-section')?.scrollIntoView({ behavior: 'smooth' });
+  };
 
   const activeFooterModal: FooterModalKind | null =
     activeModal &&
@@ -518,11 +526,6 @@ export function SinglePagePortalView({
       activeModal.kind === 'contact')
       ? activeModal.kind
       : null;
-
-  const scrollToPlans = () => {
-    if (typeof document === 'undefined') return;
-    document.getElementById('edge-plans-section')?.scrollIntoView({ behavior: 'smooth' });
-  };
 
   return (
     <div
@@ -611,7 +614,7 @@ export function SinglePagePortalView({
       ) : null}
 
       {/* Main Single-Page Scrollable Canvas */}
-      <main className="flex-1 w-full max-w-[760px] mx-auto px-4 sm:px-6 pt-5 pb-10 edge-safe-bottom-bar space-y-8">
+      <main className="flex-1 w-full max-w-[760px] mx-auto px-4 sm:px-6 pt-5 pb-10 edge-safe-bottom-bar space-y-6">
         {/* 2. Subscription Hero Card */}
         <section
           aria-label={copy.hero.eyebrow}
@@ -736,11 +739,27 @@ export function SinglePagePortalView({
                 >
                   {copy.hero.retryCta}
                 </ActionButton>
+              ) : !isAuthenticated ? (
+                <>
+                  <ActionButton
+                    variant="primary"
+                    onClick={() => openExternalTelegram(TELEGRAM_BOT_URL)}
+                    trailingIcon={<ExternalLink className="w-4 h-4" />}
+                  >
+                    {copy.hero.openBotCta}
+                  </ActionButton>
+                  <ActionButton
+                    variant="secondary"
+                    size="sm"
+                    onClick={scrollToPlans}
+                  >
+                    {copy.hero.viewPlansCta}
+                  </ActionButton>
+                </>
               ) : (
                 <ActionButton
                   variant="primary"
                   onClick={scrollToPlans}
-                  trailingIcon={<ArrowDown className="w-4 h-4" />}
                 >
                   {copy.hero.viewPlansCta}
                 </ActionButton>
@@ -761,28 +780,28 @@ export function SinglePagePortalView({
         </section>
 
         {/* 3. Quick Actions: Support & FAQ */}
-        <section aria-label={copy.quickActions.sectionTitle} className="space-y-3">
-          <h2 className="text-sm font-semibold text-[var(--edge-text-secondary)] px-0.5">
+        <section aria-label={copy.quickActions.sectionTitle} className="space-y-2">
+          <h2 className="text-xs font-semibold text-[var(--edge-text-secondary)] px-0.5">
             {copy.quickActions.sectionTitle}
           </h2>
-          <div className="grid grid-cols-2 gap-3.5 items-stretch">
+          <div className="grid grid-cols-2 gap-2.5 items-stretch">
             <button
               type="button"
               data-testid="quick-action-support"
               onClick={() => openModal({ kind: 'support' })}
-              className="edge-portal-card rounded-2xl border border-[var(--edge-border-subtle)] hover:border-[var(--edge-border-gold)] p-4 sm:p-5 text-start flex flex-col gap-3 h-full min-h-[112px] transition-[border-color,transform] duration-150 active:scale-[0.98]"
+              className="edge-portal-card rounded-2xl border border-[var(--edge-border-subtle)] hover:border-[var(--edge-border-gold)] p-3 sm:p-3.5 text-start flex flex-row items-center gap-3 h-full min-h-[76px] transition-[border-color,transform] duration-150 active:scale-[0.98]"
             >
               <span
-                className="w-10 h-10 rounded-xl bg-[var(--edge-surface-2)] border border-[var(--edge-border-gold)] flex items-center justify-center text-[#9a7411] dark:text-[#D4AF37] shrink-0"
+                className="w-9 h-9 rounded-xl bg-[var(--edge-surface-2)] border border-[var(--edge-border-gold)] flex items-center justify-center text-[#9a7411] dark:text-[#D4AF37] shrink-0"
                 aria-hidden="true"
               >
-                <Headphones className="w-5 h-5" />
+                <Headphones className="w-4 h-4" />
               </span>
               <div className="space-y-0.5 min-w-0">
-                <div className="text-sm sm:text-base font-semibold text-[var(--edge-text-primary)] truncate">
+                <div className="text-xs sm:text-sm font-semibold text-[var(--edge-text-primary)] truncate">
                   {copy.quickActions.supportTitle}
                 </div>
-                <div className="text-xs text-[var(--edge-text-secondary)] leading-snug line-clamp-2">
+                <div className="text-[10px] sm:text-[11px] text-[var(--edge-text-secondary)] leading-snug line-clamp-2">
                   {copy.quickActions.supportSubtitle}
                 </div>
               </div>
@@ -792,19 +811,19 @@ export function SinglePagePortalView({
               type="button"
               data-testid="quick-action-faq"
               onClick={() => openModal({ kind: 'faq' })}
-              className="edge-portal-card rounded-2xl border border-[var(--edge-border-subtle)] hover:border-[var(--edge-border-turquoise)] p-4 sm:p-5 text-start flex flex-col gap-3 h-full min-h-[112px] transition-[border-color,transform] duration-150 active:scale-[0.98]"
+              className="edge-portal-card rounded-2xl border border-[var(--edge-border-subtle)] hover:border-[var(--edge-border-turquoise)] p-3 sm:p-3.5 text-start flex flex-row items-center gap-3 h-full min-h-[76px] transition-[border-color,transform] duration-150 active:scale-[0.98]"
             >
               <span
-                className="w-10 h-10 rounded-xl bg-[var(--edge-surface-2)] border border-[var(--edge-border-turquoise)] flex items-center justify-center text-[#0e8a83] dark:text-[#20B2AA] shrink-0"
+                className="w-9 h-9 rounded-xl bg-[var(--edge-surface-2)] border border-[var(--edge-border-turquoise)] flex items-center justify-center text-[#0e8a83] dark:text-[#20B2AA] shrink-0"
                 aria-hidden="true"
               >
-                <HelpCircle className="w-5 h-5" />
+                <HelpCircle className="w-4 h-4" />
               </span>
               <div className="space-y-0.5 min-w-0">
-                <div className="text-sm sm:text-base font-semibold text-[var(--edge-text-primary)] truncate">
+                <div className="text-xs sm:text-sm font-semibold text-[var(--edge-text-primary)] truncate">
                   {copy.quickActions.faqTitle}
                 </div>
-                <div className="text-xs text-[var(--edge-text-secondary)] leading-snug line-clamp-2">
+                <div className="text-[10px] sm:text-[11px] text-[var(--edge-text-secondary)] leading-snug line-clamp-2">
                   {copy.quickActions.faqSubtitle}
                 </div>
               </div>
@@ -812,7 +831,10 @@ export function SinglePagePortalView({
           </div>
         </section>
 
-        {/* 4. Compact TX Hash Check Bar + Premium Horizontal Plan Carousel */}
+        {/* 4. Transaction entry panel */}
+        <TxHashLookupBar locale={locale} paymentMode={config?.paymentMode} />
+
+        {/* 5. Premium Horizontal Plan Carousel */}
         <section
           id="edge-plans-section"
           data-testid="plans-section"
@@ -827,13 +849,10 @@ export function SinglePagePortalView({
             </p>
           </div>
 
-          <TxHashLookupBar locale={locale} paymentMode={config?.paymentMode} />
-
           <SubscriptionPlanCarousel
             locale={locale}
             plans={plans}
             isRenewal={isRenewal}
-            pauseAutoAdvance={activeModal !== null}
             webApp={webApp}
             onSelectPlan={handleOpenPlanDetail}
           />
@@ -847,7 +866,7 @@ export function SinglePagePortalView({
           ) : null}
         </section>
 
-        {/* 5. Concise EDGE Introduction */}
+        {/* 5.5. Concise EDGE Introduction */}
         <section
           aria-label={copy.intro.title}
           data-testid="edge-introduction"
@@ -886,7 +905,7 @@ export function SinglePagePortalView({
         >
           <nav
             aria-label="Footer"
-            className="grid grid-cols-2 justify-items-center gap-x-4 gap-y-0.5 min-[380px]:flex min-[380px]:flex-nowrap min-[380px]:items-center min-[380px]:justify-center min-[380px]:gap-x-4 sm:gap-x-6 text-[11.5px] sm:text-xs text-[var(--edge-text-secondary)]"
+            className="grid grid-cols-2 justify-items-center gap-x-3 gap-y-0 min-[380px]:flex min-[380px]:flex-nowrap min-[380px]:items-center min-[380px]:justify-center min-[380px]:gap-x-5 sm:gap-x-7 text-[11px] sm:text-xs text-[var(--edge-text-secondary)]"
           >
             <button
               type="button"
@@ -922,16 +941,16 @@ export function SinglePagePortalView({
             </button>
           </nav>
 
-          <div className="flex flex-wrap items-center justify-center gap-3 text-[11px] text-[var(--edge-text-muted)]">
+          <div className="flex flex-col sm:flex-row items-center justify-center gap-2.5 text-[11px] text-[var(--edge-text-muted)]">
             <span dir="ltr">{copy.footer.copyright}</span>
-            <span aria-hidden="true">·</span>
-            <div role="group" aria-label={copy.footer.langSwitchLabel} className="inline-flex items-center gap-2">
+            <span aria-hidden="true" className="hidden sm:inline">·</span>
+            <div role="group" aria-label={copy.footer.langSwitchLabel} className="inline-flex items-center gap-1.5 rounded-full border border-[var(--edge-border-subtle)] bg-[var(--edge-surface-1)] px-2.5 py-1">
               <button
                 type="button"
                 data-testid="footer-lang-fa"
                 onClick={() => onLocaleChange('fa')}
                 aria-pressed={locale === 'fa'}
-                className={`min-h-[32px] px-1.5 transition-colors ${
+                className={`min-h-[36px] px-2.5 rounded-full transition-colors ${
                   locale === 'fa'
                     ? 'text-[#9a7411] dark:text-[#F0D27A] font-semibold'
                     : 'hover:text-[var(--edge-text-primary)]'
@@ -945,7 +964,7 @@ export function SinglePagePortalView({
                 data-testid="footer-lang-en"
                 onClick={() => onLocaleChange('en')}
                 aria-pressed={locale === 'en'}
-                className={`min-h-[32px] px-1.5 transition-colors ${
+                className={`min-h-[36px] px-2.5 rounded-full transition-colors ${
                   locale === 'en'
                     ? 'text-[#9a7411] dark:text-[#F0D27A] font-semibold'
                     : 'hover:text-[var(--edge-text-primary)]'

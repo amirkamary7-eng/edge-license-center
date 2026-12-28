@@ -1,9 +1,4 @@
-import {
-  ChevronLeft,
-  ChevronRight,
-  Smartphone,
-  Sparkles,
-} from 'lucide-react';
+import { ChevronLeft, ChevronRight, Smartphone, Sparkles } from 'lucide-react';
 import {
   useCallback,
   useEffect,
@@ -87,25 +82,22 @@ export interface SubscriptionPlanCarouselProps {
   locale: AppLocale;
   plans: PlanRecord[];
   isRenewal?: boolean;
-  pauseAutoAdvance?: boolean;
   webApp?: TelegramWebAppLike | null;
   onSelectPlan: (plan: PlanRecord) => void;
 }
 
 /**
  * Reusable compact horizontal floating plan carousel (Phase BOT 1.3.B hardened):
- * - Auto-advances every 5s via a single managed interval unless paused or reduced-motion is active.
- * - Initial mount immediately centers `EDGE_12M` horizontally so active card, dot, and glow match from frame 1.
+ * - User-controlled horizontal swipe only; no arrows and no auto-advance.
+ * - Initial mount centers `EDGE_12M`; pagination follows manual horizontal swipes.
  * - Live-subscribes to OS `prefers-reduced-motion` changes during the session.
  * - Independent hover/focus/manual-cooldown pause flags so `mouseLeave` / `blur` never bypass an active cooldown.
- * - 44x44px minimum touch targets on pagination dots and prev/next controls; keyboard-accessible cards (Enter/Space)
- *   without nested interactive buttons, plus double-activation lock.
+ * - Compact accessible pagination and keyboard-operable cards (Enter/Space), plus double-activation lock.
  */
 export function SubscriptionPlanCarousel({
   locale,
   plans,
   isRenewal = false,
-  pauseAutoAdvance = false,
   webApp,
   onSelectPlan,
 }: SubscriptionPlanCarouselProps) {
@@ -121,7 +113,6 @@ export function SubscriptionPlanCarousel({
   const pointerDownRef = useRef(false);
   const cooldownActiveRef = useRef(false);
 
-  const autoAdvanceTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const resumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const programmaticResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -193,7 +184,6 @@ export function SubscriptionPlanCarousel({
   // Clear all timers strictly on unmount
   useEffect(() => {
     return () => {
-      if (autoAdvanceTimerRef.current) clearInterval(autoAdvanceTimerRef.current);
       if (resumeTimerRef.current) clearTimeout(resumeTimerRef.current);
       if (scrollSyncTimerRef.current) clearTimeout(scrollSyncTimerRef.current);
       if (programmaticResetTimerRef.current) clearTimeout(programmaticResetTimerRef.current);
@@ -218,7 +208,7 @@ export function SubscriptionPlanCarousel({
         programmaticScrollRef.current = false;
         programmaticResetTimerRef.current = null;
       },
-      behavior === 'auto' ? 80 : 450
+      behavior === 'auto' ? 180 : 450
     );
   }, []);
 
@@ -246,26 +236,21 @@ export function SubscriptionPlanCarousel({
     alignToIndex(activeIndex, reducedMotion ? 'auto' : 'smooth');
   }, [activeIndex, reducedMotion, alignToIndex]);
 
-  // Single managed auto-advance interval (never spawns duplicate intervals)
+  // Keep active plan centered when document direction flips between RTL and LTR
+  const prevLocaleRef = useRef(locale);
   useEffect(() => {
-    if (autoAdvanceTimerRef.current) {
-      clearInterval(autoAdvanceTimerRef.current);
-      autoAdvanceTimerRef.current = null;
-    }
-    if (plans.length <= 1 || isPaused || reducedMotion || pauseAutoAdvance) {
-      return undefined;
-    }
-    autoAdvanceTimerRef.current = setInterval(() => {
-      programmaticScrollRef.current = true;
-      setActiveIndex((prev) => getNextCarouselIndex(prev, plans.length, 1));
-    }, SUBSCRIPTION_CAROUSEL_INTERVAL_MS);
+    if (prevLocaleRef.current === locale) return;
+    prevLocaleRef.current = locale;
+    if (plans.length === 0) return;
+    const rafId =
+      typeof requestAnimationFrame === 'function'
+        ? requestAnimationFrame(() => alignToIndex(activeIndex, 'auto'))
+        : null;
+    if (rafId === null) alignToIndex(activeIndex, 'auto');
     return () => {
-      if (autoAdvanceTimerRef.current) {
-        clearInterval(autoAdvanceTimerRef.current);
-        autoAdvanceTimerRef.current = null;
-      }
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
     };
-  }, [plans.length, isPaused, reducedMotion, pauseAutoAdvance]);
+  }, [locale, plans.length, activeIndex, alignToIndex]);
 
   // Sync activeIndex when the user manually swipes horizontally (direction-agnostic RTL & LTR)
   const handleTrackScroll = () => {
@@ -384,7 +369,7 @@ export function SubscriptionPlanCarousel({
       }}
       className="space-y-2.5"
     >
-      {/* Compact Controls Row: 44x44px touch-safe Dots + Prev/Next */}
+      {/* Touch-safe Controls Row: 44x44px Pagination Dots + Desktop/A11y Prev/Next */}
       <div className="flex items-center justify-between gap-1">
         <div
           role="tablist"
@@ -770,7 +755,6 @@ export function SubscriptionCarouselView({
         locale={locale}
         plans={plans}
         isRenewal={isRenewal}
-        pauseAutoAdvance={detailPlan !== null || checkoutPlan !== null}
         onSelectPlan={handleOpenDetail}
       />
 

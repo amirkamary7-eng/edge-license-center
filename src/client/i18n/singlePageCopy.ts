@@ -58,6 +58,7 @@ export interface SinglePageCopy {
     pendingOrderNotice: string;
     pendingOrderCta: string;
     viewPlansCta: string;
+    openBotCta: string;
     retryCta: string;
     ownerConsoleCta: string;
   };
@@ -184,6 +185,7 @@ const FA_COPY: SinglePageCopy = {
     pendingOrderNotice: 'یک سفارش در انتظار پرداخت یا تأیید دارید',
     pendingOrderCta: 'ادامه پرداخت / ثبت TxID',
     viewPlansCta: 'مشاهده پلن‌ها',
+    openBotCta: 'ورود به ربات رسمی',
     retryCta: 'تلاش مجدد',
     ownerConsoleCta: 'کنسول مدیریت مالک',
   },
@@ -234,7 +236,7 @@ const FA_COPY: SinglePageCopy = {
     terms: 'قوانین و شرایط',
     privacy: 'حریم خصوصی',
     contact: 'تماس با ما',
-    copyright: `© ${PRODUCT_NAME}`,
+    copyright: 'EDGE by AMIRBTC',
     langSwitchLabel: 'تغییر زبان',
   },
   modals: {
@@ -401,6 +403,7 @@ const EN_COPY: SinglePageCopy = {
     pendingOrderNotice: 'You have an order awaiting payment or verification',
     pendingOrderCta: 'Continue Checkout / Submit TxID',
     viewPlansCta: 'View Plans',
+    openBotCta: 'Open Official Bot',
     retryCta: 'Retry',
     ownerConsoleCta: 'Owner Console',
   },
@@ -451,7 +454,7 @@ const EN_COPY: SinglePageCopy = {
     terms: 'Terms & Conditions',
     privacy: 'Privacy Policy',
     contact: 'Contact Us',
-    copyright: `© ${PRODUCT_NAME}`,
+    copyright: 'EDGE by AMIRBTC',
     langSwitchLabel: 'Switch language',
   },
   modals: {
