@@ -82,7 +82,6 @@ export interface SubscriptionPlanCarouselProps {
   locale: AppLocale;
   plans: PlanRecord[];
   isRenewal?: boolean;
-  pauseAutoAdvance?: boolean;
   webApp?: TelegramWebAppLike | null;
   onSelectPlan: (plan: PlanRecord) => void;
 }
