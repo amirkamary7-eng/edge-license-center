@@ -1,4 +1,4 @@
-import { Activity, Info, Search, ShieldCheck } from 'lucide-react';
+import { Activity, Info, Search } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
 import type { AppLocale } from '../../i18n/locale';
 
@@ -64,7 +64,7 @@ export function TxHashLookupBar({ locale, paymentMode }: TxHashLookupBarProps) {
             </span>
             <div className="min-w-0">
               <h2 className="text-sm font-semibold text-[var(--edge-text-primary)]">
-                {locale === 'fa' ? 'بررسی و ثبت تراکنش' : 'Verify & submit transaction'}
+                {locale === 'fa' ? 'ورود هش تراکنش' : 'Transaction hash'}
               </h2>
               <p className="mt-0.5 text-[10px] sm:text-[11px] text-[var(--edge-text-muted)]">
                 {locale === 'fa' ? 'پرداخت Native USDC · شبکه Polygon PoS' : 'Native USDC · Polygon PoS network'}
@@ -72,8 +72,8 @@ export function TxHashLookupBar({ locale, paymentMode }: TxHashLookupBarProps) {
             </div>
           </div>
           <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--edge-border-turquoise)] bg-[var(--edge-turquoise)]/[0.07] px-2 py-1 text-[9px] font-semibold text-[var(--edge-turquoise-light)]">
-            <ShieldCheck className="h-3 w-3" aria-hidden="true" />
-            {locale === 'fa' ? 'امن' : 'SECURE'}
+            <Activity className="h-3 w-3" aria-hidden="true" />
+            {locale === 'fa' ? 'POLYGON' : 'POLYGON'}
           </span>
         </div>
 
@@ -101,12 +101,11 @@ export function TxHashLookupBar({ locale, paymentMode }: TxHashLookupBarProps) {
           </div>
           <button
             type="submit"
-            disabled={!isLive}
             data-testid="tx-lookup-submit"
-            className="inline-flex min-h-[46px] shrink-0 items-center justify-center gap-2 rounded-xl border border-[var(--edge-border-gold)] bg-[#D4AF37] px-4 text-xs font-bold text-[#03060B] transition-[filter,transform] hover:brightness-105 active:scale-[0.98] disabled:cursor-not-allowed disabled:border-[var(--edge-border-subtle)] disabled:bg-[var(--edge-surface-2)] disabled:text-[var(--edge-text-muted)] disabled:opacity-80"
+            className="inline-flex min-h-[46px] shrink-0 items-center justify-center gap-2 rounded-xl border border-[var(--edge-border-gold)] bg-[#D4AF37] px-4 text-xs font-bold text-[#03060B] transition-[filter,transform] hover:brightness-105 active:scale-[0.98]"
           >
             <Search className="h-3.5 w-3.5" aria-hidden="true" />
-            {locale === 'fa' ? 'بررسی هش' : 'Check hash'}
+            {locale === 'fa' ? 'بررسی قالب' : 'Check format'}
           </button>
         </form>
 
