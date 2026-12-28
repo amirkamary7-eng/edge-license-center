@@ -672,9 +672,10 @@ function scanScheduleEntryFields(entry, token, expectedAppId) {
           if (!visit(item, depth + 1)) break;
         }
       } else {
-        for (const [key, child] of Object.entries(value)) {
+        for (const key in value) {
+          if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
           scanString(key);
-          if (!visit(child, depth + 1)) break;
+          if (!visit(value[key], depth + 1)) break;
         }
       }
       return true;
