@@ -234,7 +234,7 @@ const FA_COPY: SinglePageCopy = {
     terms: 'قوانین و شرایط',
     privacy: 'حریم خصوصی',
     contact: 'تماس با ما',
-    copyright: `© ${PRODUCT_NAME}`,
+    copyright: 'EDGE by AMIRBTC',
     langSwitchLabel: 'تغییر زبان',
   },
   modals: {
@@ -451,7 +451,7 @@ const EN_COPY: SinglePageCopy = {
     terms: 'Terms & Conditions',
     privacy: 'Privacy Policy',
     contact: 'Contact Us',
-    copyright: `© ${PRODUCT_NAME}`,
+    copyright: 'EDGE by AMIRBTC',
     langSwitchLabel: 'Switch language',
   },
   modals: {
