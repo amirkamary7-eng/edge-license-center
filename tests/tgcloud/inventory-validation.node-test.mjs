@@ -2,9 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import {
+  classifyHttpOrEnvelopeError,
   collectRemoteModuleNamesFromMap,
   parseSchedulesFromObject,
   parseTasksResultObject,
+  summarizeSchedulesState,
 } from "../../scripts/tgcloud/remote-inventory.js";
 import { shouldFailClosedOnModuleInventory } from "../../scripts/tgcloud/inventory-validation.js";
 
@@ -154,4 +156,77 @@ test("invalid entries in tasks scope are counted and fail closed by the real col
   assert.equal(inventory.skippedInvalidNames, 1);
   assert.equal(inventory.wrapperDiagnostics.tasksDirUncertain, true);
   assert.equal(shouldFailClosedOnModuleInventory(inventory), true);
+});
+
+test("schedule state machine distinguishes NOT_REPORTED from an explicit empty map", () => {
+  const notReportedGet = parseSchedulesFromObject(undefined, TOKEN, APP_ID);
+  const notReportedTasks = parseTasksResultObject({ queue: { pending: 0, running: 0 } }, TOKEN, APP_ID);
+  const notReported = summarizeSchedulesState({
+    getOk: true, schedGet: notReportedGet, tasksOk: true, tasksParsed: notReportedTasks,
+  });
+  assert.equal(notReported.status, "NOT_REPORTED");
+  assert.equal(notReported.parseOk, true);
+
+  const emptyGet = parseSchedulesFromObject({}, TOKEN, APP_ID);
+  const explicitEmpty = summarizeSchedulesState({
+    getOk: true, schedGet: emptyGet, tasksOk: true, tasksParsed: notReportedTasks,
+  });
+  assert.equal(emptyGet.present, true);
+  assert.equal(emptyGet.parseOk, true);
+  assert.equal(explicitEmpty.status, "OK");
+  assert.deepEqual(explicitEmpty.names, []);
+  assert.equal(explicitEmpty.source, "manage_get.schedules");
+});
+
+test("schedule state machine covers tasks fallback, unsupported API, malformed data, and generic failure", () => {
+  const absent = parseSchedulesFromObject(null, TOKEN, APP_ID);
+  const fallbackTasks = parseTasksResultObject({
+    queue: { pending: 1, running: 0 }, schedules: { from_tasks: {} },
+  }, TOKEN, APP_ID);
+  assert.equal(summarizeSchedulesState({
+    getOk: true, schedGet: absent, tasksOk: true, tasksParsed: fallbackTasks,
+  }).source, "manage_tasks.schedules");
+
+  assert.equal(summarizeSchedulesState({
+    getOk: true, schedGet: absent, tasksOk: false, tasksParsed: fallbackTasks,
+    tasksError: "UNSUPPORTED_TASKS_API",
+  }).status, "UNSUPPORTED_TASKS_API");
+
+  const invalid = parseSchedulesFromObject({ broken: { enabled: "yes" } }, TOKEN, APP_ID);
+  assert.equal(summarizeSchedulesState({ getOk: true, schedGet: invalid }).status, "UNKNOWN");
+  assert.equal(summarizeSchedulesState({
+    getOk: true, schedGet: absent, tasksOk: false, tasksParsed: fallbackTasks,
+    tasksError: "HTTP_ERROR",
+  }).status, "UNKNOWN");
+  assert.equal(summarizeSchedulesState({ malformedOscDetected: true }).error, "MALFORMED_OSC");
+});
+
+test("UNSUPPORTED_TASKS_API requires a specific tasks capability signal", () => {
+  assert.equal(classifyHttpOrEnvelopeError(200, { error_type: "UNKNOWN_METHOD" }, "", true).errCat, "UNSUPPORTED_TASKS_API");
+  assert.equal(classifyHttpOrEnvelopeError(200, { description: "Tasks API is not supported" }, "", true).errCat, "UNSUPPORTED_TASKS_API");
+  assert.equal(classifyHttpOrEnvelopeError(200, { error_type: "UNKNOWN_METHOD" }, "", false).errCat, "UNKNOWN_API_ERROR");
+  assert.equal(classifyHttpOrEnvelopeError(404, { description: "Not found" }, "", true).errCat, "HTTP_ERROR");
+});
+
+test("generic HTTP and server or gateway failures never map to UNSUPPORTED_TASKS_API", () => {
+  for (const status of [405, 500, 501, 502, 503, 504]) {
+    assert.equal(classifyHttpOrEnvelopeError(status, { description: "Tasks API unsupported" }, "", true).errCat, "HTTP_ERROR");
+  }
+  assert.equal(classifyHttpOrEnvelopeError(200, { error: "gateway error" }, "", true).errCat, "UNKNOWN_API_ERROR");
+  assert.equal(classifyHttpOrEnvelopeError(200, { error_type: "UNKNOWN_METHOD" }, "", false).errCat, "UNKNOWN_API_ERROR");
+});
+
+test("schedule input depth and node limits are independently enforced", () => {
+  let deep = "leaf";
+  for (let i = 0; i < 34; i += 1) deep = { child: deep };
+  const depthResult = parseSchedulesFromObject({
+    too_deep: { ...VALID_ENTRY, input: deep },
+  }, TOKEN, APP_ID);
+  assert.equal(depthResult.parseOk, false);
+
+  const wide = Array.from({ length: 10001 }, () => "x");
+  const nodeResult = parseSchedulesFromObject({
+    too_wide: { ...VALID_ENTRY, input: wide },
+  }, TOKEN, APP_ID);
+  assert.equal(nodeResult.parseOk, false);
 });

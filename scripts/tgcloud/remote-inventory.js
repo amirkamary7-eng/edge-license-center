@@ -85,7 +85,7 @@ function scanHeaders(headers, token, expectedAppId) {
   return { secretLeak, malformedOsc };
 }
 
-function classifyHttpOrEnvelopeError(status, envelope, rawText, allowUnsupportedTasks = false) {
+export function classifyHttpOrEnvelopeError(status, envelope, rawText, allowUnsupportedTasks = false) {
   const strippedText = stripAnsi(rawText);
   const hasMalOsc = MALFORMED_OSC_RE.test(strippedText);
   const parts = [strippedText];
@@ -782,6 +782,46 @@ export function parseTasksResultObject(result, token, expectedAppId) {
   };
 }
 
+export function summarizeSchedulesState({
+  malformedOscDetected = false,
+  getOk = false,
+  schedGet = { present: false, parseOk: false, error: null, names: [], skippedInvalid: 0 },
+  tasksOk = false,
+  tasksParsed = { schedPresent: false, schedParseOk: false, schedError: null, scheduleNames: [], skippedInvalid: 0 },
+  tasksError = null,
+  getError = null,
+}) {
+  if (malformedOscDetected) {
+    return { source: "none", status: "UNKNOWN", parseOk: false, error: "MALFORMED_OSC", names: [], skippedInvalid: 0 };
+  }
+  if (getOk && schedGet.present && schedGet.parseOk) {
+    return { source: "manage_get.schedules", status: "OK", parseOk: true, error: null, names: schedGet.names, skippedInvalid: schedGet.skippedInvalid };
+  }
+  if (getOk && schedGet.present && !schedGet.parseOk) {
+    return { source: "manage_get.schedules", status: "UNKNOWN", parseOk: false, error: schedGet.error || "SCHEDULES_INVALID", names: schedGet.names, skippedInvalid: schedGet.skippedInvalid };
+  }
+  if (getOk && !schedGet.present && tasksOk && tasksParsed.schedPresent) {
+    if (!tasksParsed.schedParseOk) {
+      return { source: "manage_tasks.schedules", status: "UNKNOWN", parseOk: false, error: tasksParsed.schedError || "SCHEDULES_INVALID_ENTRY", names: tasksParsed.scheduleNames, skippedInvalid: tasksParsed.skippedInvalid };
+    }
+    return { source: "manage_tasks.schedules", status: "OK", parseOk: true, error: null, names: tasksParsed.scheduleNames, skippedInvalid: 0 };
+  }
+  if (getOk && !schedGet.present && tasksOk && !tasksParsed.schedPresent) {
+    return { source: "none", status: "NOT_REPORTED", parseOk: true, error: null, names: [], skippedInvalid: 0 };
+  }
+  if (getOk && !schedGet.present && !tasksOk && tasksError === "UNSUPPORTED_TASKS_API") {
+    return { source: "none", status: "UNSUPPORTED_TASKS_API", parseOk: true, error: null, names: [], skippedInvalid: 0 };
+  }
+  return {
+    source: "none",
+    status: "UNKNOWN",
+    parseOk: false,
+    error: !getOk ? (getError || "GET_FAILED") : (tasksError || "SCHEDULES_UNAVAILABLE"),
+    names: [],
+    skippedInvalid: schedGet.skippedInvalid + tasksParsed.skippedInvalid,
+  };
+}
+
 async function main() {
   let secretLeakDetected = false;
   let malformedOscDetected = false;
@@ -878,82 +918,15 @@ async function main() {
     if (tasksParsed.secretLeak) secretLeakDetected = true;
     if (tasksParsed.malformedOsc) malformedOscDetected = true;
 
-    let schedulesSummary;
-    if (malformedOscDetected) {
-      schedulesSummary = {
-        source: "none",
-        status: "UNKNOWN",
-        parseOk: false,
-        error: "MALFORMED_OSC",
-        names: [],
-        skippedInvalid: 0,
-      };
-    } else if (getOk && schedGet.present && schedGet.parseOk) {
-      schedulesSummary = {
-        source: "manage_get.schedules",
-        status: "OK",
-        parseOk: true,
-        error: null,
-        names: schedGet.names,
-        skippedInvalid: schedGet.skippedInvalid,
-      };
-    } else if (getOk && schedGet.present && !schedGet.parseOk) {
-      schedulesSummary = {
-        source: "manage_get.schedules",
-        status: "UNKNOWN",
-        parseOk: false,
-        error: schedGet.error || "SCHEDULES_INVALID",
-        names: schedGet.names,
-        skippedInvalid: schedGet.skippedInvalid,
-      };
-    } else if (getOk && !schedGet.present && tasksOk && tasksParsed.schedPresent) {
-      if (!tasksParsed.schedParseOk) {
-        schedulesSummary = {
-          source: "manage_tasks.schedules",
-          status: "UNKNOWN",
-          parseOk: false,
-          error: tasksParsed.schedError || "SCHEDULES_INVALID_ENTRY",
-          names: tasksParsed.scheduleNames,
-          skippedInvalid: tasksParsed.skippedInvalid,
-        };
-      } else {
-        schedulesSummary = {
-          source: "manage_tasks.schedules",
-          status: "OK",
-          parseOk: true,
-          error: null,
-          names: tasksParsed.scheduleNames,
-          skippedInvalid: 0,
-        };
-      }
-    } else if (getOk && !schedGet.present && tasksOk && !tasksParsed.schedPresent) {
-      schedulesSummary = {
-        source: "none",
-        status: "NOT_REPORTED",
-        parseOk: true,
-        error: null,
-        names: [],
-        skippedInvalid: 0,
-      };
-    } else if (getOk && !schedGet.present && !tasksOk && tasksRes.errCat === "UNSUPPORTED_TASKS_API") {
-      schedulesSummary = {
-        source: "none",
-        status: "UNSUPPORTED_TASKS_API",
-        parseOk: true,
-        error: null,
-        names: [],
-        skippedInvalid: 0,
-      };
-    } else {
-      schedulesSummary = {
-        source: "none",
-        status: "UNKNOWN",
-        parseOk: false,
-        error: !getOk ? (getRes.errCat || "GET_FAILED") : (tasksRes.errCat || "SCHEDULES_UNAVAILABLE"),
-        names: [],
-        skippedInvalid: schedGet.skippedInvalid + tasksParsed.skippedInvalid,
-      };
-    }
+    const schedulesSummary = summarizeSchedulesState({
+      malformedOscDetected,
+      getOk,
+      schedGet,
+      tasksOk,
+      tasksParsed,
+      tasksError: tasksRes.errCat,
+      getError: getRes.errCat,
+    });
 
     const summary = {
       mode: "STRICT_READ_ONLY_INVENTORY",
