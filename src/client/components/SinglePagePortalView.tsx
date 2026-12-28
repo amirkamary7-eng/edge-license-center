@@ -513,6 +513,11 @@ export function SinglePagePortalView({
 
   const isRenewal = heroState === 'ACTIVE PRO' || heroState === 'EXPIRED';
 
+  const scrollToPlans = () => {
+    if (typeof document === 'undefined') return;
+    document.getElementById('edge-plans-section')?.scrollIntoView({ behavior: 'smooth' });
+  };
+
   const activeFooterModal: FooterModalKind | null =
     activeModal &&
     (activeModal.kind === 'about' ||
