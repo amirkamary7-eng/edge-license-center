@@ -605,7 +605,7 @@ export function SinglePagePortalView({
       ) : null}
 
       {/* Main Single-Page Scrollable Canvas */}
-      <main className="flex-1 w-full max-w-[760px] mx-auto px-4 sm:px-6 pt-5 pb-10 edge-safe-bottom-bar space-y-8">
+      <main className="flex-1 w-full max-w-[760px] mx-auto px-4 sm:px-6 pt-5 pb-10 edge-safe-bottom-bar space-y-6">
         {/* 2. Subscription Hero Card */}
         <section
           aria-label={copy.hero.eyebrow}
@@ -770,7 +770,7 @@ export function SinglePagePortalView({
                 className="w-9 h-9 rounded-xl bg-[var(--edge-surface-2)] border border-[var(--edge-border-gold)] flex items-center justify-center text-[#9a7411] dark:text-[#D4AF37] shrink-0"
                 aria-hidden="true"
               >
-                <Headphones className="w-5 h-5" />
+                <Headphones className="w-4 h-4" />
               </span>
               <div className="space-y-0.5 min-w-0">
                 <div className="text-xs sm:text-sm font-semibold text-[var(--edge-text-primary)] truncate">
@@ -792,7 +792,7 @@ export function SinglePagePortalView({
                 className="w-9 h-9 rounded-xl bg-[var(--edge-surface-2)] border border-[var(--edge-border-turquoise)] flex items-center justify-center text-[#0e8a83] dark:text-[#20B2AA] shrink-0"
                 aria-hidden="true"
               >
-                <HelpCircle className="w-5 h-5" />
+                <HelpCircle className="w-4 h-4" />
               </span>
               <div className="space-y-0.5 min-w-0">
                 <div className="text-xs sm:text-sm font-semibold text-[var(--edge-text-primary)] truncate">
