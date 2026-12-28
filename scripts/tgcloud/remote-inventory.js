@@ -118,7 +118,7 @@ export function classifyHttpOrEnvelopeError(status, envelope, rawText, allowUnsu
     !anyMalOsc &&
     (
       errType === "UNKNOWN_METHOD" ||
-      /\bunknown_method\b|\bdoes not support tasks\b|\btasks(?:\s+api|\s+endpoint|\s+method)?\s+(?:is\s+)?(?:not\s+supported|unsupported)\b|\bunsupported\s+tasks(?:\s+api|\s+endpoint|\s+method)?\b/i.test(combined)
+      (status !== 404 && /\bunknown_method\b|\bdoes not support tasks\b|\btasks(?:\s+api|\s+endpoint|\s+method)?\s+(?:is\s+)?(?:not\s+supported|unsupported)\b|\bunsupported\s+tasks(?:\s+api|\s+endpoint|\s+method)?\b/i.test(combined))
     )
   ) {
     return { errCat: "UNSUPPORTED_TASKS_API", malformedOsc: anyMalOsc };
@@ -127,7 +127,13 @@ export function classifyHttpOrEnvelopeError(status, envelope, rawText, allowUnsu
   return { errCat: "UNKNOWN_API_ERROR", malformedOsc: anyMalOsc };
 }
 
-function httpGetJsonStrict(expectedAppId, endpointName, token, { maxBytes = MAX_RESPONSE_BYTES, timeoutMs = HTTP_TIMEOUT_MS } = {}) {
+export function httpGetJsonStrict(expectedAppId, endpointName, token, {
+  maxBytes = MAX_RESPONSE_BYTES,
+  timeoutMs = HTTP_TIMEOUT_MS,
+  requestImpl = https.request,
+  host = API_HOST,
+  port = API_PORT,
+} = {}) {
   if (!/^app[0-9]+$/.test(expectedAppId) || (endpointName !== "get" && endpointName !== "tasks")) {
     return Promise.resolve({ ok: false, errCat: "INVALID_PATH", status: null, result: null, secretLeak: false, malformedOsc: false });
   }
@@ -160,11 +166,11 @@ function httpGetJsonStrict(expectedAppId, endpointName, token, { maxBytes = MAX_
     };
 
     try {
-      req = https.request(
+      req = requestImpl(
         {
           protocol: "https:",
-          hostname: API_HOST,
-          port: API_PORT,
+          hostname: host,
+          port,
           path: apiPath,
           method: "GET",
           rejectUnauthorized: true,
@@ -204,8 +210,9 @@ function httpGetJsonStrict(expectedAppId, endpointName, token, { maxBytes = MAX_
             const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
             total += buf.length;
             if (total > maxBytes) {
+              finish({ ok: false, errCat: "MAX_BUFFER_EXCEEDED", status, result: null });
               res.destroy();
-              return finish({ ok: false, errCat: "MAX_BUFFER_EXCEEDED", status, result: null });
+              return;
             }
             chunks.push(buf);
           });
@@ -657,20 +664,23 @@ function scanScheduleEntryFields(entry, token, expectedAppId) {
     if (Array.isArray(value) || isPlainObject(value)) {
       if (seen.has(value)) {
         invalidStructure = true;
-        return;
+        return false;
       }
       seen.add(value);
       if (Array.isArray(value)) {
-        for (const item of value) visit(item, depth + 1);
+        for (const item of value) {
+          if (!visit(item, depth + 1)) break;
+        }
       } else {
         for (const [key, child] of Object.entries(value)) {
           scanString(key);
-          visit(child, depth + 1);
+          if (!visit(child, depth + 1)) break;
         }
       }
-      return;
+      return true;
     }
     invalidStructure = true;
+    return false;
   };
   if (Object.prototype.hasOwnProperty.call(entry, "input")) visit(entry.input, 0);
 
@@ -822,6 +832,74 @@ export function summarizeSchedulesState({
   };
 }
 
+
+export function evaluateRemoteInventoryState({ getRes, tasksRes, token, expectedAppId }) {
+  let secretLeakDetected = Boolean(getRes?.secretLeak || tasksRes?.secretLeak);
+  let malformedOscDetected = Boolean(getRes?.malformedOsc || tasksRes?.malformedOsc);
+  const getOk = getRes?.ok === true;
+  const tasksOk = tasksRes?.ok === true;
+  const revInfo = getOk ? parseRevisionFromObject(getRes.result)
+    : { parseOk: false, error: getRes?.errCat || "GET_FAILED", revision: null };
+  const canonicalSchema = getOk ? inspectCanonicalModulesSchema(getRes.result) : inspectCanonicalModulesSchema(null);
+  const modInv = getOk ? collectRemoteModuleNamesFromMap(getRes.result.canonical_modules, token, expectedAppId) : {
+    remoteDirPresent: false, totalFiles: 0, skippedInvalidNames: 0, skippedSymlinks: null,
+    secretLeak: false, malformedOsc: false,
+    groups: { tasks: [], endpoints: [], handlers: [], lib: [], root: [], other: [] },
+    wrapperPresence: Object.fromEntries(TARGET_WRAPPERS.map((w) => [w, "UNKNOWN"])),
+    wrapperDiagnostics: { tasksDirUncertain: true, walkErrors: 0, unexpectedInTasks: 0,
+      skippedInTasksScope: 0, skippedUnrelated: 0, unknownReasons: [getRes?.errCat || "GET_FAILED"] },
+  };
+  if (modInv.secretLeak) secretLeakDetected = true;
+  if (modInv.malformedOsc) malformedOscDetected = true;
+  const schedGet = getOk ? parseSchedulesFromObject(getRes.result.schedules, token, expectedAppId)
+    : { present: false, parseOk: false, error: getRes?.errCat || "GET_FAILED", names: [], skippedInvalid: 0, secretLeak: false, malformedOsc: false };
+  if (schedGet.secretLeak) secretLeakDetected = true;
+  if (schedGet.malformedOsc) malformedOscDetected = true;
+  const tasksParsed = tasksOk && !malformedOscDetected ? parseTasksResultObject(tasksRes.result, token, expectedAppId) : {
+    queueOk: false, pending: null, running: null,
+    queueError: tasksOk ? "MALFORMED_OSC" : (tasksRes?.errCat || "TASKS_FAILED"),
+    schedPresent: false, schedParseOk: false,
+    schedError: tasksOk ? "MALFORMED_OSC" : (tasksRes?.errCat || "TASKS_FAILED"),
+    scheduleNames: [], skippedInvalid: 0, secretLeak: false, malformedOsc: false,
+  };
+  if (tasksParsed.secretLeak) secretLeakDetected = true;
+  if (tasksParsed.malformedOsc) malformedOscDetected = true;
+  const schedulesSummary = summarizeSchedulesState({
+    malformedOscDetected, getOk, schedGet, tasksOk, tasksParsed,
+    tasksError: tasksRes?.errCat, getError: getRes?.errCat,
+  });
+  const summary = {
+    mode: "STRICT_READ_ONLY_INVENTORY",
+    fetchStatus: getOk ? "OK" : (getRes?.errCat || "UNKNOWN_API_ERROR"),
+    tasksStatus: tasksOk ? "OK" : (tasksRes?.errCat || "UNKNOWN_API_ERROR"),
+    secretLeakDetected, malformedOscDetected,
+    revision: revInfo.parseOk ? revInfo.revision : null,
+    revisionParseOk: revInfo.parseOk,
+    revisionError: revInfo.parseOk ? null : (revInfo.error || "STATE_INVALID"),
+    remoteDirPresent: modInv.remoteDirPresent,
+    canonicalModulesPresent: canonicalSchema.canonicalModulesPresent,
+    canonicalModulesType: canonicalSchema.canonicalModulesType,
+    canonicalModulesArrayLength: canonicalSchema.canonicalModulesArrayLength,
+    canonicalModulesPlainObject: canonicalSchema.canonicalModulesPlainObject,
+    knownResultKeysPresent: canonicalSchema.knownResultKeysPresent,
+    unknownResultKeyCount: canonicalSchema.unknownResultKeyCount,
+    totalFiles: modInv.totalFiles, skippedInvalidNames: modInv.skippedInvalidNames,
+    skippedSymlinks: modInv.skippedSymlinks,
+    symlinkCountStatus: modInv.skippedSymlinks === null ? "NOT_EXPOSED_BY_SOURCE" : "REPORTED",
+    groups: modInv.groups, wrapperPresence: modInv.wrapperPresence,
+    wrapperDiagnostics: modInv.wrapperDiagnostics,
+    queue: { pending: tasksParsed.pending, running: tasksParsed.running },
+    schedules: schedulesSummary,
+  };
+  const hasUnknownWrapper = Object.values(modInv.wrapperPresence).some((value) => value === "UNKNOWN");
+  const failClosed = secretLeakDetected || malformedOscDetected || !getOk || !modInv.remoteDirPresent ||
+    shouldFailClosedOnModuleInventory(modInv) || !revInfo.parseOk || hasUnknownWrapper ||
+    modInv.wrapperDiagnostics.tasksDirUncertain || modInv.wrapperDiagnostics.walkErrors > 0 ||
+    (!tasksOk && tasksRes?.errCat !== "UNSUPPORTED_TASKS_API") ||
+    (tasksOk && !tasksParsed.queueOk) || !schedulesSummary.parseOk || schedulesSummary.skippedInvalid > 0;
+  return { summary, failClosed, revision: revInfo, moduleInventory: modInv, tasks: tasksParsed, schedules: schedulesSummary };
+}
+
 async function main() {
   let secretLeakDetected = false;
   let malformedOscDetected = false;
@@ -851,132 +929,12 @@ async function main() {
     }
     console.log("[ok] Fail-closed format and App ID prefix check passed (values redacted).");
 
-    // 1. In-memory read-only GET /<appId>/manage/get
+    // Network reads remain confined to the operational entry point.
     const getRes = await httpGetJsonStrict(expectedAppId, "get", token);
-    if (getRes.secretLeak) secretLeakDetected = true;
-    if (getRes.malformedOsc) malformedOscDetected = true;
-    const getOk = getRes.ok;
-
-    // 2. In-memory read-only GET /<appId>/manage/tasks
     const tasksRes = await httpGetJsonStrict(expectedAppId, "tasks", token);
-    if (tasksRes.secretLeak) secretLeakDetected = true;
-    if (tasksRes.malformedOsc) malformedOscDetected = true;
-    const tasksOk = tasksRes.ok;
-
-    const revInfo = getOk
-      ? parseRevisionFromObject(getRes.result)
-      : { parseOk: false, error: getRes.errCat || "GET_FAILED", revision: null };
-
-    const canonicalSchema = getOk
-      ? inspectCanonicalModulesSchema(getRes.result)
-      : inspectCanonicalModulesSchema(null);
-
-    const modInv = getOk
-      ? collectRemoteModuleNamesFromMap(getRes.result.canonical_modules, token, expectedAppId)
-      : {
-          remoteDirPresent: false,
-          totalFiles: 0,
-          skippedInvalidNames: 0,
-          skippedSymlinks: null,
-          secretLeak: false,
-          malformedOsc: false,
-          groups: { tasks: [], endpoints: [], handlers: [], lib: [], root: [], other: [] },
-          wrapperPresence: Object.fromEntries(TARGET_WRAPPERS.map((w) => [w, "UNKNOWN"])),
-          wrapperDiagnostics: {
-            tasksDirUncertain: true,
-            walkErrors: 0,
-            unexpectedInTasks: 0,
-            skippedInTasksScope: 0,
-            skippedUnrelated: 0,
-            unknownReasons: [getRes.errCat || "GET_FAILED"],
-          },
-        };
-    if (modInv.secretLeak) secretLeakDetected = true;
-    if (modInv.malformedOsc) malformedOscDetected = true;
-
-    const schedGet = getOk
-      ? parseSchedulesFromObject(getRes.result.schedules, token, expectedAppId)
-      : { present: false, parseOk: false, error: getRes.errCat || "GET_FAILED", names: [], skippedInvalid: 0, secretLeak: false, malformedOsc: false };
-    if (schedGet.secretLeak) secretLeakDetected = true;
-    if (schedGet.malformedOsc) malformedOscDetected = true;
-
-    const tasksParsed = tasksOk && !malformedOscDetected
-      ? parseTasksResultObject(tasksRes.result, token, expectedAppId)
-      : {
-          queueOk: false,
-          pending: null,
-          running: null,
-          queueError: tasksOk ? "MALFORMED_OSC" : (tasksRes.errCat || "TASKS_FAILED"),
-          schedPresent: false,
-          schedParseOk: false,
-          schedError: tasksOk ? "MALFORMED_OSC" : (tasksRes.errCat || "TASKS_FAILED"),
-          scheduleNames: [],
-          skippedInvalid: 0,
-          secretLeak: false,
-          malformedOsc: false,
-        };
-    if (tasksParsed.secretLeak) secretLeakDetected = true;
-    if (tasksParsed.malformedOsc) malformedOscDetected = true;
-
-    const schedulesSummary = summarizeSchedulesState({
-      malformedOscDetected,
-      getOk,
-      schedGet,
-      tasksOk,
-      tasksParsed,
-      tasksError: tasksRes.errCat,
-      getError: getRes.errCat,
-    });
-
-    const summary = {
-      mode: "STRICT_READ_ONLY_INVENTORY",
-      fetchStatus: getOk ? "OK" : (getRes.errCat || "UNKNOWN_API_ERROR"),
-      tasksStatus: tasksOk ? "OK" : (tasksRes.errCat || "UNKNOWN_API_ERROR"),
-      secretLeakDetected,
-      malformedOscDetected,
-      revision: revInfo.parseOk ? revInfo.revision : null,
-      revisionParseOk: revInfo.parseOk,
-      revisionError: revInfo.parseOk ? null : (revInfo.error || "STATE_INVALID"),
-      remoteDirPresent: modInv.remoteDirPresent,
-      canonicalModulesPresent: canonicalSchema.canonicalModulesPresent,
-      canonicalModulesType: canonicalSchema.canonicalModulesType,
-      canonicalModulesArrayLength: canonicalSchema.canonicalModulesArrayLength,
-      canonicalModulesPlainObject: canonicalSchema.canonicalModulesPlainObject,
-      knownResultKeysPresent: canonicalSchema.knownResultKeysPresent,
-      unknownResultKeyCount: canonicalSchema.unknownResultKeyCount,
-      totalFiles: modInv.totalFiles,
-      skippedInvalidNames: modInv.skippedInvalidNames,
-      skippedSymlinks: modInv.skippedSymlinks,
-          symlinkCountStatus: modInv.skippedSymlinks === null ? "NOT_EXPOSED_BY_SOURCE" : "REPORTED",
-      groups: modInv.groups,
-      wrapperPresence: modInv.wrapperPresence,
-      wrapperDiagnostics: modInv.wrapperDiagnostics,
-      queue: {
-        pending: tasksParsed.pending,
-        running: tasksParsed.running,
-      },
-      schedules: schedulesSummary,
-    };
-
-    console.log(JSON.stringify(summary, null, 2));
-
-    const hasUnknownWrapper = Object.values(modInv.wrapperPresence).some((v) => v === "UNKNOWN");
-    const failClosed =
-      secretLeakDetected ||
-      malformedOscDetected ||
-      !getOk ||
-      !modInv.remoteDirPresent ||
-      shouldFailClosedOnModuleInventory(modInv) ||
-      !revInfo.parseOk ||
-      hasUnknownWrapper ||
-      modInv.wrapperDiagnostics.tasksDirUncertain ||
-      modInv.wrapperDiagnostics.walkErrors > 0 ||
-      (!tasksOk && tasksRes.errCat !== "UNSUPPORTED_TASKS_API") ||
-      (tasksOk && !tasksParsed.queueOk) ||
-      !schedulesSummary.parseOk ||
-      schedulesSummary.skippedInvalid > 0;
-
-    if (failClosed) {
+    const evaluation = evaluateRemoteInventoryState({ getRes, tasksRes, token, expectedAppId });
+    console.log(JSON.stringify(evaluation.summary, null, 2));
+    if (evaluation.failClosed) {
       console.error("[RESULT] REMOTE INVENTORY FAILED OR INCOMPLETE (fail-closed; raw output suppressed for public-repo safety).");
       process.exitCode = 1;
       return;
