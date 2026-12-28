@@ -245,7 +245,7 @@ test("schedule input depth 32 and node count 10000 are accepted; next values fai
   let accessed = 0;
   const wideArray = new Proxy(new Array(20000).fill("x"), {
     get(target, property, receiver) {
-      if (typeof property === "string" && /^\\d+$/.test(property)) accessed += 1;
+      if (typeof property === "string" && /^\d+$/.test(property)) accessed += 1;
       return Reflect.get(target, property, receiver);
     },
   });
